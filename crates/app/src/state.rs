@@ -21,13 +21,12 @@ pub enum View {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaState {
     Connecting,
-    #[expect(dead_code, reason = "a conexão de mídia entra na fase de voz")]
     Connected,
     Reconnecting,
 }
 
 /// Sons de aviso (tocados pelo motor de áudio)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Sound {
     JoinCall,
     LeaveCall,

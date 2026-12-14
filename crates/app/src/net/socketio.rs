@@ -6,7 +6,11 @@
 //! - acks com tempo limite ([`SocketIo::emit_with_ack`]);
 //! - responde aos pings do servidor e detecta queda pela falta deles.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -58,11 +62,39 @@ impl std::fmt::Display for AckError {
     }
 }
 
+type ReplyFn = Box<dyn FnOnce(Result<Value, AckError>) + Send>;
+
+/// Resposta de um ack: chamada uma única vez (resposta, tempo esgotado ou conexão fechada)
+#[derive(Clone)]
+struct Reply(Arc<Mutex<Option<ReplyFn>>>);
+
+impl Reply {
+    fn new(f: impl FnOnce(Result<Value, AckError>) + Send + 'static) -> Self {
+        Self(Arc::new(Mutex::new(Some(Box::new(f)))))
+    }
+
+    fn call(&self, result: Result<Value, AckError>) {
+        let f = self.0.lock().unwrap().take();
+        if let Some(f) = f {
+            f(result);
+        }
+    }
+}
+
+/// Ack aguardando resposta; se for descartado sem resposta, avisa `Closed`
+struct AckSlot(Reply);
+
+impl Drop for AckSlot {
+    fn drop(&mut self) {
+        self.0.call(Err(AckError::Closed));
+    }
+}
+
 enum Command {
     Emit {
         event: String,
         data: Option<Value>,
-        ack: Option<oneshot::Sender<Value>>,
+        ack: Option<AckSlot>,
     },
     Disconnect,
 }
@@ -103,19 +135,36 @@ impl SocketIo {
         data: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, AckError> {
-        let (ack_tx, ack_rx) = oneshot::channel();
-        self.tx
-            .send(Command::Emit {
-                event: event.to_string(),
-                data,
-                ack: Some(ack_tx),
-            })
-            .map_err(|_| AckError::Closed)?;
-        match tokio::time::timeout(timeout, ack_rx).await {
-            Ok(Ok(v)) => Ok(v),
-            Ok(Err(_)) => Err(AckError::Closed),
-            Err(_) => Err(AckError::Timeout),
-        }
+        let (tx, rx) = oneshot::channel();
+        self.emit_with_ack_ordered(event, data, timeout, move |r| {
+            let _ = tx.send(r);
+        });
+        rx.await.unwrap_or(Err(AckError::Closed))
+    }
+
+    /// Como [`Self::emit_with_ack`], mas `on_reply` roda na task do cliente, na
+    /// ordem dos pacotes: uma resposta com um retrato do estado (lista de
+    /// usuários, histórico) chega antes de qualquer evento posterior a ela.
+    /// Precisa de um runtime tokio (o tempo limite é uma task).
+    pub fn emit_with_ack_ordered(
+        &self,
+        event: &str,
+        data: Option<Value>,
+        timeout: Duration,
+        on_reply: impl FnOnce(Result<Value, AckError>) + Send + 'static,
+    ) {
+        let reply = Reply::new(on_reply);
+        let timer = reply.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            timer.call(Err(AckError::Timeout));
+        });
+        // Se o cliente já terminou, o `AckSlot` descartado responde `Closed`
+        let _ = self.tx.send(Command::Emit {
+            event: event.to_string(),
+            data,
+            ack: Some(AckSlot(reply)),
+        });
     }
 
     /// Desconexão intencional (sem reconectar)
@@ -152,7 +201,7 @@ type Ws =
 struct Pending {
     event: String,
     data: Option<Value>,
-    ack: Option<oneshot::Sender<Value>>,
+    ack: Option<AckSlot>,
 }
 
 enum SessionEnd {
@@ -256,7 +305,7 @@ async fn session(
     queue: &mut Vec<Pending>,
     on_event: &impl Fn(SocketEvent),
 ) -> SessionEnd {
-    let mut acks: HashMap<u64, oneshot::Sender<Value>> = HashMap::new();
+    let mut acks: HashMap<u64, AckSlot> = HashMap::new();
     let mut next_ack = 0u64;
 
     for p in queue.drain(..) {
@@ -302,8 +351,8 @@ async fn session(
                     }
                     Incoming::Event(name, data) => on_event(SocketEvent::Event { name, data }),
                     Incoming::Ack(id, data) => {
-                        if let Some(tx) = acks.remove(&id) {
-                            let _ = tx.send(data);
+                        if let Some(slot) = acks.remove(&id) {
+                            slot.0.call(Ok(data));
                         }
                     }
                     Incoming::ServerDisconnect => {
@@ -320,8 +369,8 @@ async fn session(
 fn encode(
     event: &str,
     data: Option<Value>,
-    ack: Option<oneshot::Sender<Value>>,
-    acks: &mut HashMap<u64, oneshot::Sender<Value>>,
+    ack: Option<AckSlot>,
+    acks: &mut HashMap<u64, AckSlot>,
     next_ack: &mut u64,
 ) -> String {
     let payload = match data {
@@ -433,7 +482,7 @@ mod tests {
             encode("a", Some(json!({ "x": 1 })), None, &mut acks, &mut next),
             r#"42["a",{"x":1}]"#
         );
-        let (tx, _rx) = oneshot::channel();
+        let tx = AckSlot(Reply::new(|_| {}));
         assert_eq!(
             encode("b", None, Some(tx), &mut acks, &mut next),
             r#"421["b"]"#
@@ -446,25 +495,8 @@ mod tests {
 #[cfg(test)]
 mod integration {
     use super::*;
-    use concord_server::{build, config::Config};
     use serde_json::json;
     use tokio::net::TcpListener;
-
-    fn config() -> Config {
-        let dir = std::env::temp_dir().join(format!("concord-app-test-{}", std::process::id()));
-        Config::from_env(dir, |k| {
-            (k == "LIVEKIT_API_SECRET")
-                .then(|| "segredo-de-teste-com-mais-de-32-caracteres".to_string())
-        })
-    }
-
-    /// Sobe o servidor; devolve a porta e a task (abortar = derrubar o servidor)
-    async fn serve(listener: TcpListener) -> tokio::task::JoinHandle<()> {
-        let (router, _app) = build(config());
-        tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        })
-    }
 
     async fn next(rx: &mut mpsc::UnboundedReceiver<SocketEvent>) -> SocketEvent {
         tokio::time::timeout(Duration::from_secs(10), rx.recv())
@@ -491,9 +523,7 @@ mod integration {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn conecta_responde_ack_e_reconecta() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server_port = listener.local_addr().unwrap().port();
-        let _server = serve(listener).await;
+        let server_port = crate::test_server::spawn();
         let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = proxy_listener.local_addr().unwrap().port();
         let link = proxy(proxy_listener, server_port);
@@ -559,9 +589,7 @@ mod integration {
 
     #[tokio::test]
     async fn ack_sem_resposta_expira() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let _server = serve(listener).await;
+        let port = crate::test_server::spawn();
         let socket = SocketIo::connect(&format!("127.0.0.1:{port}"), |_| {}).unwrap();
         // join-voice-channel sem join-server: o servidor não responde
         let err = socket

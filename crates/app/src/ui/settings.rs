@@ -16,6 +16,9 @@ pub struct SettingsForm {
     pub nickname: String,
     pub server: String,
     pub copied_until: Option<Instant>,
+    /// Dispositivos listados ao abrir (enumerar é lento em alguns sistemas)
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
 }
 
 pub fn open(app: &mut Concord) {
@@ -29,6 +32,8 @@ pub fn open(app: &mut Concord) {
         nickname,
         server: app.server.clone(),
         copied_until: None,
+        inputs: crate::media::audio::input_devices(),
+        outputs: crate::media::audio::output_devices(),
     });
 }
 
@@ -85,6 +90,8 @@ pub fn show(ctx: &egui::Context, app: &mut Concord) {
                             profile(ui, app);
                             ui.add_space(8.0);
                             server(ui, app);
+                            ui.add_space(8.0);
+                            devices(ui, app);
                             ui.add_space(8.0);
                             noise(ui, app);
                         });
@@ -275,6 +282,90 @@ fn server(ui: &mut egui::Ui, app: &mut Concord) {
     });
 }
 
+/// Combo de dispositivo; `None` = padrão do sistema. Devolve a escolha nova, se mudou.
+fn device_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: egui::Id,
+    current: Option<&str>,
+    options: &[String],
+) -> Option<Option<String>> {
+    let mut changed = None;
+    let selected = current.unwrap_or("Padrão do sistema");
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(RichText::new(selected).size(12.5))
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_label(current.is_none(), "Padrão do sistema")
+                .clicked()
+            {
+                changed = Some(None);
+            }
+            for name in options {
+                if ui
+                    .selectable_label(current == Some(name.as_str()), name)
+                    .clicked()
+                {
+                    changed = Some(Some(name.clone()));
+                }
+            }
+        })
+        .response
+        .labelled_by(label);
+    changed.filter(|new| new.as_deref() != current)
+}
+
+fn devices(ui: &mut egui::Ui, app: &mut Concord) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(icon::HEADSET).size(13.0).color(SECONDARY));
+        ui.label(widgets::section_label("Dispositivos de Áudio"));
+    });
+    let (inputs, outputs) = match &app.ui.settings {
+        Some(f) => (f.inputs.clone(), f.outputs.clone()),
+        None => return,
+    };
+    card(ui, |ui| {
+        ui.columns(2, |cols| {
+            let label = cols[0].label(
+                RichText::new("Microfone")
+                    .size(12.0)
+                    .color(ON_SURFACE_VARIANT),
+            );
+            let mic = app.settings.mic_device.clone();
+            if let Some(new) = device_combo(
+                &mut cols[0],
+                "mic_device",
+                label.id,
+                mic.as_deref(),
+                &inputs,
+            ) {
+                app.set_mic_device(new);
+            }
+            let label = cols[1].label(
+                RichText::new("Alto-falante / Fone")
+                    .size(12.0)
+                    .color(ON_SURFACE_VARIANT),
+            );
+            let speaker = app.settings.speaker_device.clone();
+            if let Some(new) = device_combo(
+                &mut cols[1],
+                "speaker_device",
+                label.id,
+                speaker.as_deref(),
+                &outputs,
+            ) {
+                app.set_speaker_device(new);
+            }
+        });
+        ui.label(
+            RichText::new("A troca vale na hora, inclusive no meio da call.")
+                .size(11.0)
+                .color(ON_SURFACE_VARIANT),
+        );
+    });
+}
+
 fn noise(ui: &mut egui::Ui, app: &mut Concord) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(icon::MICROPHONE).size(13.0).color(PRIMARY));
@@ -344,7 +435,7 @@ fn noise(ui: &mut egui::Ui, app: &mut Concord) {
                 .clicked()
             {
                 app.settings.noise_mode = mode;
-                app.settings.save();
+                app.apply_noise_settings();
             }
         }
     });
@@ -367,7 +458,7 @@ fn noise(ui: &mut egui::Ui, app: &mut Concord) {
                         .checkbox(&mut app.settings.noise_gate_enabled, "")
                         .changed()
                     {
-                        app.settings.save();
+                        app.apply_noise_settings();
                     }
                 });
             });
@@ -386,7 +477,7 @@ fn noise(ui: &mut egui::Ui, app: &mut Concord) {
                 let slider =
                     egui::Slider::new(&mut app.settings.noise_threshold, 1..=60).show_value(false);
                 if ui.add(slider).drag_stopped() {
-                    app.settings.save();
+                    app.apply_noise_settings();
                 }
                 ui.horizontal(|ui| {
                     ui.label(

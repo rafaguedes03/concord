@@ -2,7 +2,8 @@
 //! Cada método corresponde a um handler do App.jsx do app Electron.
 
 use std::{
-    sync::{Arc, OnceLock, mpsc},
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock, mpsc},
     time::{Duration, Instant},
 };
 
@@ -12,6 +13,11 @@ use serde_json::json;
 use crate::{
     config::Settings,
     images::ImageCache,
+    media::{
+        self, MediaEvent, NoiseSettings,
+        audio::{Mixer, StreamThread},
+        session::{self, ConnectParams, MediaSession},
+    },
     net::socketio::{SocketEvent, SocketIo},
     state::{Effect, MediaState, Model, Sound, View},
     ui::UiState,
@@ -23,6 +29,8 @@ const SOCKET_DROP_GRACE: Duration = Duration::from_secs(15);
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 /// Tempo máximo esperando a resposta do servidor
 const ACK_TIMEOUT: Duration = Duration::from_secs(6);
+/// Tentativas de reconectar a mídia depois que o LiveKit desiste sozinho
+const MEDIA_RETRY_ATTEMPTS: u32 = 3;
 
 /// Mensagens das tasks de fundo para a thread da interface
 #[derive(Debug)]
@@ -40,6 +48,24 @@ pub enum AppEvent {
         rejoin: bool,
     },
     VoiceJoinFailed(String),
+    /// Resultado de uma conexão de mídia (`attempt` 0 = entrada na call)
+    MediaReady {
+        generation: u64,
+        rejoin: bool,
+        attempt: u32,
+        channel: Channel,
+        result: Result<MediaSession, String>,
+    },
+    Media {
+        generation: u64,
+        event: MediaEvent,
+    },
+    RetryMedia {
+        generation: u64,
+        channel: Channel,
+        attempt: u32,
+    },
+    OutputReady(Result<StreamThread, String>),
     Alert(String),
     VersionChecked(VersionInfo),
     ChatImage(String),
@@ -96,6 +122,14 @@ pub struct Concord {
     /// Saída pela bandeja: fecha a janela de verdade
     pub quitting: bool,
     pub window_hidden: bool,
+    /// Vozes da call + efeitos sonoros (tocados pela saída de áudio)
+    pub mixer: Arc<Mutex<Mixer>>,
+    output: Option<StreamThread>,
+    output_starting: bool,
+    sounds: HashMap<Sound, Arc<[f32]>>,
+    media: Option<MediaSession>,
+    /// Muda a cada conexão/desconexão de mídia: eventos de sessões antigas são ignorados
+    media_generation: u64,
 }
 
 impl Concord {
@@ -121,6 +155,12 @@ impl Concord {
             next_update_check: Instant::now() + UPDATE_CHECK_INTERVAL,
             quitting: false,
             window_hidden: false,
+            mixer: Arc::default(),
+            output: None,
+            output_starting: false,
+            sounds: HashMap::new(),
+            media: None,
+            media_generation: 0,
         };
         // Com apelido salvo, entra direto (como o app antigo)
         if !app.settings.nickname.is_empty() {
@@ -190,6 +230,40 @@ impl Concord {
                      proxy do Cloudflare, configure LIVEKIT_URL no server/.env)."
                 ));
             }
+            AppEvent::MediaReady {
+                generation,
+                rejoin,
+                attempt,
+                channel,
+                result,
+            } => self.on_media_ready(generation, rejoin, attempt, channel, result),
+            AppEvent::Media { generation, event } => {
+                if generation == self.media_generation {
+                    self.on_media_event(event);
+                }
+            }
+            AppEvent::RetryMedia {
+                generation,
+                channel,
+                attempt,
+            } => {
+                let same_call = self
+                    .model
+                    .voice_channel
+                    .as_ref()
+                    .is_some_and(|c| c.id == channel.id);
+                // Se o socket caiu junto, a volta à call acontece quando ele reconectar
+                if generation == self.media_generation && same_call && self.model.connected {
+                    self.connect_media(channel, true, attempt);
+                }
+            }
+            AppEvent::OutputReady(result) => {
+                self.output_starting = false;
+                match result {
+                    Ok(output) => self.output = Some(output),
+                    Err(err) => tracing::error!("[Áudio] Saída de áudio indisponível: {err}"),
+                }
+            }
             AppEvent::Alert(msg) => self.alert(msg),
             AppEvent::VersionChecked(info) => {
                 if let Some(version) = info.version {
@@ -210,9 +284,40 @@ impl Concord {
         self.ui.alert = Some(msg.into());
     }
 
-    /// Efeitos sonoros (o motor de áudio entra na fase de voz)
-    pub fn play(&self, sound: Sound) {
-        tracing::debug!("[Som] {sound:?}");
+    /// Toca um efeito sonoro (sintetizado uma vez e guardado)
+    pub fn play(&mut self, sound: Sound) {
+        self.ensure_output();
+        let samples = self
+            .sounds
+            .entry(sound)
+            .or_insert_with(|| media::sounds::render(sound).into())
+            .clone();
+        if let Ok(mut m) = self.mixer.lock() {
+            m.play(samples);
+        }
+    }
+
+    /// Abre a saída de áudio na primeira vez que algo precisa tocar
+    fn ensure_output(&mut self) {
+        // Testes nunca abrem os dispositivos de áudio da máquina
+        if cfg!(test) || self.output.is_some() || self.output_starting {
+            return;
+        }
+        self.output_starting = true;
+        let device = self.settings.speaker_device.clone();
+        let mixer = self.mixer.clone();
+        let notifier = self.notifier.clone();
+        self.rt.spawn_blocking(move || {
+            let result = media::audio::start_output(device, mixer).map_err(|e| format!("{e:#}"));
+            notifier.send(AppEvent::OutputReady(result));
+        });
+    }
+
+    /// Reabre a saída (troca de alto-falante)
+    pub fn restart_output(&mut self) {
+        self.output = None;
+        self.output_starting = false;
+        self.ensure_output();
     }
 
     fn apply_effects(&mut self, effects: Vec<Effect>) {
@@ -333,17 +438,18 @@ impl Concord {
             "avatarUrl": self.settings.avatar,
         });
         let notifier = self.notifier.clone();
-        self.spawn(async move {
-            match socket
-                .emit_with_ack(events::JOIN_SERVER, Some(payload), ACK_TIMEOUT)
-                .await
-                .map(serde_json::from_value::<JoinServerAck>)
-            {
+        let _guard = self.rt.enter();
+        // Retrato de usuários e canais: precisa chegar na ordem dos eventos do socket
+        socket.emit_with_ack_ordered(
+            events::JOIN_SERVER,
+            Some(payload),
+            ACK_TIMEOUT,
+            move |reply| match reply.map(serde_json::from_value::<JoinServerAck>) {
                 Ok(Ok(ack)) => notifier.send(AppEvent::JoinedServer(ack)),
                 Ok(Err(err)) => tracing::error!("[Socket] resposta inválida do join-server: {err}"),
                 Err(err) => tracing::warn!("[Socket] join-server sem resposta: {err}"),
-            }
-        });
+            },
+        );
     }
 
     fn on_joined_server(&mut self, ack: JoinServerAck) {
@@ -408,22 +514,23 @@ impl Concord {
         };
         let channel_id = channel_id.to_string();
         let notifier = self.notifier.clone();
-        self.spawn(async move {
-            let reply = socket
-                .emit_with_ack(
-                    events::GET_MESSAGES,
-                    Some(json!({ "channelId": channel_id })),
-                    ACK_TIMEOUT,
-                )
-                .await;
-            if let Ok(value) = reply {
-                let messages = serde_json::from_value(value).unwrap_or_default();
-                notifier.send(AppEvent::Messages {
-                    channel_id,
-                    messages,
-                });
-            }
-        });
+        let _guard = self.rt.enter();
+        // Histórico na ordem certa: um `new-message` depois dele não se perde
+        let payload = json!({ "channelId": channel_id });
+        socket.emit_with_ack_ordered(
+            events::GET_MESSAGES,
+            Some(payload),
+            ACK_TIMEOUT,
+            move |reply| {
+                if let Ok(value) = reply {
+                    let messages = serde_json::from_value(value).unwrap_or_default();
+                    notifier.send(AppEvent::Messages {
+                        channel_id,
+                        messages,
+                    });
+                }
+            },
+        );
     }
 
     pub fn select_text_channel(&mut self, channel: &Channel) {
@@ -579,44 +686,267 @@ impl Concord {
         });
 
         let notifier = self.notifier.clone();
-        self.spawn(async move {
-            let reply = socket
-                .emit_with_ack(
-                    events::JOIN_VOICE_CHANNEL,
-                    Some(json!({ "channelId": channel.id })),
-                    ACK_TIMEOUT,
-                )
-                .await;
-            let event = match reply.map(serde_json::from_value::<JoinVoiceAck>) {
-                Ok(Ok(ack)) if ack.success => AppEvent::VoiceJoined {
-                    channel,
-                    users: ack.users_in_room,
-                    rejoin,
-                },
-                Ok(_) => AppEvent::VoiceJoinFailed("O servidor recusou a entrada no canal".into()),
-                Err(err) => AppEvent::VoiceJoinFailed(format!(
-                    "Servidor não respondeu a \"{}\" ({err})",
-                    events::JOIN_VOICE_CHANNEL
-                )),
-            };
-            notifier.send(event);
-        });
+        let _guard = self.rt.enter();
+        let payload = json!({ "channelId": channel.id });
+        socket.emit_with_ack_ordered(
+            events::JOIN_VOICE_CHANNEL,
+            Some(payload),
+            ACK_TIMEOUT,
+            move |reply| {
+                let event = match reply.map(serde_json::from_value::<JoinVoiceAck>) {
+                    Ok(Ok(ack)) if ack.success => AppEvent::VoiceJoined {
+                        channel,
+                        users: ack.users_in_room,
+                        rejoin,
+                    },
+                    Ok(_) => {
+                        AppEvent::VoiceJoinFailed("O servidor recusou a entrada no canal".into())
+                    }
+                    Err(err) => AppEvent::VoiceJoinFailed(format!(
+                        "Servidor não respondeu a \"{}\" ({err})",
+                        events::JOIN_VOICE_CHANNEL
+                    )),
+                };
+                notifier.send(event);
+            },
+        );
     }
 
     fn on_voice_joined(&mut self, channel: Channel, users: Vec<User>, rejoin: bool) {
         self.joining_voice = false;
-        self.model.on_joined_voice(channel, users);
+        self.model.on_joined_voice(channel.clone(), users);
         if !rejoin {
             self.model.view = View::Call;
         }
-        self.model.media = None;
-        if !rejoin {
-            self.play(Sound::JoinCall);
+        self.connect_media(channel, rejoin, 0);
+    }
+
+    /// Conecta a mídia (LiveKit) do canal: token → sala → microfone com o processador de voz
+    fn connect_media(&mut self, channel: Channel, rejoin: bool, attempt: u32) {
+        self.disconnect_media();
+        let Some(socket) = self.socket().cloned() else {
+            return;
+        };
+        self.ensure_output();
+        self.model.media = Some(if rejoin || attempt > 0 {
+            MediaState::Reconnecting
+        } else {
+            MediaState::Connecting
+        });
+
+        let generation = self.media_generation;
+        let server = self.server.clone();
+        let muted = self.model.me.as_ref().is_some_and(|m| m.is_muted);
+        let noise = NoiseSettings::from_settings(&self.settings);
+        let mic_device = self.settings.mic_device.clone();
+        let mixer = self.mixer.clone();
+        let notifier = self.notifier.clone();
+        let events = notifier.clone();
+        let notify: session::Notify =
+            Arc::new(move |event| events.send(AppEvent::Media { generation, event }));
+        self.spawn(async move {
+            let result = async {
+                let reply = socket
+                    .emit_with_ack(
+                        events::GET_LIVEKIT_TOKEN,
+                        Some(json!({ "channelId": channel.id })),
+                        ACK_TIMEOUT,
+                    )
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "Servidor não respondeu a \"{}\" ({e})",
+                            events::GET_LIVEKIT_TOKEN
+                        )
+                    })?;
+                let ack: LivekitTokenAck =
+                    serde_json::from_value(reply).map_err(|e| e.to_string())?;
+                let token = match (ack.success, ack.token) {
+                    (true, Some(token)) => token,
+                    _ => {
+                        return Err(ack
+                            .error
+                            .unwrap_or_else(|| "Servidor não gerou o token do LiveKit".into()));
+                    }
+                };
+                let url = ack
+                    .livekit_url
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or_else(|| media::livekit_url(&server, ack.livekit_port));
+                let params = ConnectParams {
+                    url,
+                    token,
+                    muted,
+                    noise,
+                    mic_device,
+                    open_mic: !cfg!(test),
+                };
+                session::connect(params, mixer, notify)
+                    .await
+                    .map_err(|e| format!("{e:#}"))
+            }
+            .await;
+            notifier.send(AppEvent::MediaReady {
+                generation,
+                rejoin,
+                attempt,
+                channel,
+                result,
+            });
+        });
+    }
+
+    fn on_media_ready(
+        &mut self,
+        generation: u64,
+        rejoin: bool,
+        attempt: u32,
+        channel: Channel,
+        result: Result<MediaSession, String>,
+    ) {
+        let current = generation == self.media_generation
+            && self
+                .model
+                .voice_channel
+                .as_ref()
+                .is_some_and(|c| c.id == channel.id);
+        match result {
+            Ok(session) if !current => {
+                // A pessoa saiu ou trocou de call enquanto conectava
+                self.spawn(session.close());
+            }
+            Ok(session) => {
+                // O mute pode ter mudado enquanto conectava
+                session.set_muted(self.model.me.as_ref().is_some_and(|m| m.is_muted));
+                self.mixer.lock().unwrap().volumes.deafened =
+                    self.model.me.as_ref().is_some_and(|m| m.is_deafened);
+                self.media = Some(session);
+                self.model.media = Some(MediaState::Connected);
+                tracing::info!("[App] Mídia conectada via LiveKit SFU");
+                if !rejoin && attempt == 0 {
+                    self.play(Sound::JoinCall);
+                }
+            }
+            Err(_) if !current => {}
+            Err(err) if attempt == 0 => {
+                tracing::error!("[App] Falha ao entrar na call: {err}");
+                self.leave_voice();
+                self.alert(format!(
+                    "Não foi possível conectar a voz: {err}\n\nVerifique se o servidor está com o LiveKit \
+                     ativo e com as portas TCP 7880/7881 e UDP 7882 liberadas (se o domínio passa pelo \
+                     proxy do Cloudflare, configure LIVEKIT_URL no server/.env)."
+                ));
+            }
+            Err(err) => {
+                tracing::warn!("[App] Tentativa {attempt} de reconectar a mídia falhou: {err}");
+                self.schedule_media_retry(channel, attempt + 1);
+            }
         }
     }
 
-    /// Encerra a mídia local (LiveKit)
-    fn disconnect_media(&mut self) {}
+    fn on_media_event(&mut self, event: MediaEvent) {
+        match event {
+            MediaEvent::Speakers(ids) => self.model.speaking = ids.into_iter().collect(),
+            MediaEvent::Reconnecting => self.model.media = Some(MediaState::Reconnecting),
+            MediaEvent::Reconnected => self.model.media = Some(MediaState::Connected),
+            MediaEvent::MicFailed(err) => tracing::error!("[App] Erro ao acessar microfone: {err}"),
+            MediaEvent::Disconnected(reason) => {
+                // O SDK desistiu: busca um token novo e entra de novo na sala
+                let Some(channel) = self.model.voice_channel.clone() else {
+                    return;
+                };
+                tracing::warn!("[App] Mídia caiu ({reason}), tentando voltar");
+                self.disconnect_media();
+                self.model.media = Some(MediaState::Reconnecting);
+                self.schedule_media_retry(channel, 1);
+            }
+        }
+    }
+
+    fn schedule_media_retry(&mut self, channel: Channel, attempt: u32) {
+        if attempt > MEDIA_RETRY_ATTEMPTS {
+            self.leave_voice();
+            self.alert(
+                "A conexão de voz caiu e não foi possível reconectar. Entre na call novamente.",
+            );
+            return;
+        }
+        let generation = self.media_generation;
+        let notifier = self.notifier.clone();
+        self.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500 * attempt as u64)).await;
+            notifier.send(AppEvent::RetryMedia {
+                generation,
+                channel,
+                attempt,
+            });
+        });
+    }
+
+    /// Encerra a mídia local (LiveKit, microfone e vozes)
+    fn disconnect_media(&mut self) {
+        self.media_generation += 1;
+        if let Some(session) = self.media.take() {
+            self.spawn(session.close());
+        }
+        self.model.speaking.clear();
+    }
+
+    // ==================== Áudio ====================
+
+    /// Aplica modo de ruído / sensibilidade na call em andamento
+    pub fn apply_noise_settings(&mut self) {
+        self.settings.save();
+        if let Some(media) = &self.media {
+            media.set_noise(NoiseSettings::from_settings(&self.settings));
+        }
+    }
+
+    pub fn set_mic_device(&mut self, device: Option<String>) {
+        self.settings.mic_device = device.clone();
+        self.settings.save();
+        if let Some(media) = &self.media {
+            let generation = self.media_generation;
+            let notifier = self.notifier.clone();
+            let _guard = self.rt.enter();
+            media.switch_mic(
+                device,
+                Arc::new(move |event| notifier.send(AppEvent::Media { generation, event })),
+            );
+        }
+    }
+
+    pub fn set_speaker_device(&mut self, device: Option<String>) {
+        self.settings.speaker_device = device;
+        self.settings.save();
+        self.restart_output();
+    }
+
+    pub fn user_volume(&self, user_id: &str) -> (u16, bool) {
+        let m = self.mixer.lock().unwrap();
+        (
+            m.volumes.user.get(user_id).copied().unwrap_or(100),
+            m.volumes.user_muted.contains(user_id),
+        )
+    }
+
+    /// Volume da voz de outra pessoa (0 a 200 %)
+    pub fn set_user_volume(&self, user_id: &str, volume: u16) {
+        self.mixer
+            .lock()
+            .unwrap()
+            .volumes
+            .user
+            .insert(user_id.to_string(), volume.min(200));
+    }
+
+    /// Silencia outra pessoa só para mim
+    pub fn toggle_user_local_mute(&self, user_id: &str) {
+        let mut m = self.mixer.lock().unwrap();
+        if !m.volumes.user_muted.remove(user_id) {
+            m.volumes.user_muted.insert(user_id.to_string());
+        }
+    }
 
     fn leave_voice_locally(&mut self) {
         self.socket_drop_deadline = None;
@@ -647,6 +977,9 @@ impl Concord {
             return;
         };
         self.apply_effects(vec![effect]);
+        if let Some(media) = &self.media {
+            media.set_muted(muted);
+        }
         if let Some(s) = self.socket() {
             s.emit(events::UPDATE_USER_STATE, json!({ "isMuted": muted }));
         }
@@ -657,6 +990,10 @@ impl Concord {
             return;
         };
         self.apply_effects(vec![effect]);
+        self.mixer.lock().unwrap().volumes.deafened = deafened;
+        if let Some(media) = &self.media {
+            media.set_muted(muted);
+        }
         if let Some(s) = self.socket() {
             s.emit(
                 events::UPDATE_USER_STATE,
@@ -758,6 +1095,12 @@ impl Concord {
 
     /// Desconecta ao sair do app
     pub fn shutdown(&mut self) {
+        // Sai da sala do LiveKit de verdade antes de fechar (os outros veem na hora)
+        if let Some(session) = self.media.take() {
+            let _ = self.rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), session.close()).await
+            });
+        }
         if self.model.voice_channel.is_some() {
             self.leave_voice_locally();
         }
@@ -771,7 +1114,6 @@ impl Concord {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use concord_server::{build, config::Config};
 
     struct Harness {
         rt: tokio::runtime::Runtime,
@@ -786,17 +1128,7 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            let dir = std::env::temp_dir().join(format!("concord-app-flow-{}", std::process::id()));
-            let config = Config::from_env(dir, |k| {
-                (k == "LIVEKIT_API_SECRET")
-                    .then(|| "segredo-de-teste-com-mais-de-32-caracteres".into())
-            });
-            let listener = rt
-                .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-                .unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let (router, _app) = build(config);
-            rt.spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let port = crate::test_server::spawn();
             Self {
                 rt,
                 ctx: egui::Context::default(),
@@ -832,7 +1164,15 @@ mod tests {
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "tempo esgotado esperando: {what}"
+                    "tempo esgotado esperando: {what}; estado: {:?}",
+                    apps.iter()
+                        .map(|a| (
+                            a.model.me.as_ref().map(|m| m.nickname.clone()),
+                            a.model.users.len(),
+                            a.model.connected,
+                            a.ui.alert.clone()
+                        ))
+                        .collect::<Vec<_>>()
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }

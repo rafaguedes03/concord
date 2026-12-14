@@ -8,7 +8,10 @@ use super::{
     theme::*,
     widgets::{self, AvatarSpec, Tone},
 };
-use crate::{app::Concord, state::View};
+use crate::{
+    app::Concord,
+    state::{MediaState, View},
+};
 
 const TILE: egui::Vec2 = egui::vec2(220.0, 160.0);
 
@@ -40,6 +43,15 @@ pub fn show(ui: &mut egui::Ui, app: &mut Concord) {
                         .size(12.0)
                         .color(ON_SURFACE_VARIANT),
                 );
+                let status = match app.model.media {
+                    Some(MediaState::Connecting) => Some("Conectando a voz..."),
+                    Some(MediaState::Reconnecting) => Some("Reconectando a voz..."),
+                    _ => None,
+                };
+                if let Some(status) = status {
+                    ui.add(egui::Spinner::new().size(12.0).color(TERTIARY));
+                    ui.label(RichText::new(status).size(12.0).color(TERTIARY));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let label = format!("{}  Voltar ao Chat", icon::CHAT_CIRCLE_TEXT);
                     if widgets::text_button(ui, &label, Tone::Neutral, true).clicked() {
@@ -104,7 +116,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut Concord) {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(16.0, 16.0);
                             for u in &users {
-                                let (rect, _) = ui.allocate_exact_size(TILE, Sense::hover());
+                                let (rect, tile) = ui.allocate_exact_size(TILE, Sense::click());
                                 let speaking = app.model.speaking.contains(&u.id);
                                 ui.painter()
                                     .rect_filled(rect, CornerRadius::same(12), SURFACE);
@@ -142,7 +154,12 @@ pub fn show(ui: &mut egui::Ui, app: &mut Concord) {
                                 if me {
                                     name.push_str(" (você)");
                                 }
+                                let (volume, locally_muted) = app.user_volume(&u.id);
                                 let mut status = String::new();
+                                if locally_muted {
+                                    status.push_str(icon::SPEAKER_SLASH);
+                                    status.push(' ');
+                                }
                                 if u.is_muted {
                                     status.push_str(icon::MICROPHONE_SLASH);
                                 }
@@ -161,9 +178,58 @@ pub fn show(ui: &mut egui::Ui, app: &mut Concord) {
                                         ON_SURFACE
                                     },
                                 );
+
+                                // Volume e mute só para mim (clique direito, como no app antigo)
+                                if !me {
+                                    tile.on_hover_text("Clique direito: volume").context_menu(
+                                        |ui| {
+                                            user_menu(
+                                                ui,
+                                                app,
+                                                &u.id,
+                                                &u.nickname,
+                                                volume,
+                                                locally_muted,
+                                            );
+                                        },
+                                    );
+                                }
                             }
                         });
                     });
             });
     });
+}
+
+/// Menu de volume de outro participante (0 a 200 %) e mute local
+fn user_menu(
+    ui: &mut egui::Ui,
+    app: &mut Concord,
+    user_id: &str,
+    nickname: &str,
+    volume: u16,
+    muted: bool,
+) {
+    ui.set_min_width(220.0);
+    ui.label(RichText::new(nickname).strong());
+    ui.separator();
+    ui.label(widgets::section_label("Volume do usuário"));
+    let mut v = volume;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().slider_width = 150.0;
+        if ui
+            .add(egui::Slider::new(&mut v, 0..=200).suffix("%").step_by(5.0))
+            .changed()
+        {
+            app.set_user_volume(user_id, v);
+        }
+    });
+    if v != 100 && ui.button("Voltar para 100%").clicked() {
+        app.set_user_volume(user_id, 100);
+    }
+    ui.separator();
+    let mut m = muted;
+    if ui.checkbox(&mut m, "Silenciar para mim").changed() {
+        app.toggle_user_local_mute(user_id);
+    }
 }

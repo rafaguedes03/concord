@@ -6,9 +6,12 @@ mod app;
 mod config;
 mod images;
 mod instance;
+mod media;
 mod net;
 mod platform;
 mod state;
+#[cfg(test)]
+mod test_server;
 mod tray;
 mod ui;
 
