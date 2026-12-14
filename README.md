@@ -34,7 +34,7 @@ Um aplicativo desktop completo e moderno com foco em comunicação por voz de al
    - Lista visual de participantes conectados embaixo de cada canal na barra lateral.
 
 5. **Servidor Leve para Hospedar em Casa:**
-   - Backend Node.js + Socket.IO super rápido.
+   - Backend em Rust (axum + socket.io): um binário só, sem Node.js.
    - Seus amigos conectam pelo seu IP local ou público (ou por ferramentas como Radmin VPN / ZeroTier / Hamachi / Port Forwarding).
 
 6. **Aplicativo Executável Windows (.exe):**
@@ -52,7 +52,7 @@ INICIAR-SERVIDOR.bat
 O terminal mostrará o seu IP para você passar aos seus amigos (ex: `http://192.168.1.100:3000`).
 
 #### LiveKit (voz e transmissão de tela)
-A voz e a tela passam pelo [LiveKit](https://github.com/livekit/livekit), que o `server.js` inicia sozinho:
+A voz e a tela passam pelo [LiveKit](https://github.com/livekit/livekit), que o `concord-server` inicia sozinho:
 1. Baixe o `livekit-server` da [página de releases](https://github.com/livekit/livekit/releases) para o seu sistema e coloque em:
    - Windows: `server/bin/livekit-server.exe`
    - Linux: `server/bin/livekit-server` (ou instale no `PATH`)
@@ -77,7 +77,8 @@ dist-electron\Discord Clone.exe
 
 ## 🛠️ Scripts Disponíveis (Desenvolvedor)
 
-- `npm run start:server` - Inicia o servidor (socket.io + LiveKit SFU).
+- `cargo run --release -p concord-server` (ou `npm run start:server`) - Inicia o servidor (socket.io + LiveKit SFU).
+- `cargo test --workspace` - Testes do servidor, inclusive o protocolo socket.io de ponta a ponta.
 - `npm run dev` - Roda o frontend no navegador com Vite.
 - `npm run dev:electron` - Abre o app diretamente no Electron em modo dev.
 - `npm run build:exe` - Compila o executável `.exe` Windows portátil em `dist-electron/`.

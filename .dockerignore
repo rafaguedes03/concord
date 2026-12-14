@@ -6,11 +6,12 @@ build-temp
 installer
 src
 scripts
+target
 .git
 *.exe
 server/.env
 server/livekit.yaml
-server/bin/livekit-server*
+server/bin
 server/public/*.exe
 server/public/*.zip
 server/public/*.asar

@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "dev:electron": "electron .",
-    "start:server": "node server/server.js",
+    "start:server": "cargo run --release -p concord-server",
     "build": "vite build",
     "build:exe": "vite build && electron-builder --win --dir",
     "build:deb": "vite build && electron-builder --linux deb"

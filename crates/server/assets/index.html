@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Concord - Servidor de Chamadas</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: 'Inter', -apple-system, sans-serif;
+      background-color: #1e1f22;
+      color: #dbdee1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      padding: 20px;
+    }
+    .card {
+      background-color: #313338;
+      border: 1px solid #3f4147;
+      border-radius: 12px;
+      padding: 40px;
+      max-width: 520px;
+      width: 100%;
+      text-align: center;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+    }
+    .logo {
+      width: 72px;
+      height: 72px;
+      background-color: #5865F2;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 28px;
+      font-weight: 800;
+      color: white;
+      margin-bottom: 20px;
+      box-shadow: 0 4px 15px rgba(88, 101, 242, 0.4);
+    }
+    h1 { color: white; font-size: 26px; font-weight: 800; margin-bottom: 8px; }
+    p { color: #949ba4; font-size: 14px; line-height: 1.5; margin-bottom: 24px; }
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: rgba(35, 165, 90, 0.15);
+      color: #23a55a;
+      padding: 6px 14px;
+      border-radius: 20px;
+      font-size: 12px;
+      font-weight: 700;
+      margin-bottom: 24px;
+    }
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      background-color: #23a55a;
+      border-radius: 50%;
+      animation: pulse 1.5s infinite;
+    }
+    @keyframes pulse {
+      0% { opacity: 0.6; }
+      50% { opacity: 1; transform: scale(1.2); }
+      100% { opacity: 0.6; }
+    }
+    .btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      width: 100%;
+      background-color: #5865F2;
+      color: white;
+      text-decoration: none;
+      padding: 14px 24px;
+      border-radius: 8px;
+      font-size: 15px;
+      font-weight: 700;
+      transition: background 0.2s, transform 0.1s;
+      margin-bottom: 12px;
+    }
+    .btn:hover { background-color: #4752c4; transform: translateY(-1px); }
+    .btn-secondary {
+      background-color: #2b2d31;
+      color: #dbdee1;
+      border: 1px solid #3f4147;
+      font-size: 13px;
+      padding: 10px;
+    }
+    .btn-secondary:hover { background-color: #35373c; color: white; }
+    .features {
+      margin-top: 24px;
+      padding-top: 20px;
+      border-top: 1px solid #3f4147;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      text-align: left;
+    }
+    .feature-item {
+      font-size: 12px;
+      color: #949ba4;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .feature-item strong { color: white; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo">C</div>
+    <h1>Concord</h1>
+    <div class="status-badge">
+      <span class="status-dot"></span>
+      SERVIDOR ONLINE ({{SERVER_ADDRESS}})
+    </div>
+    <p>Converse com seus amigos com IA DeepFilterNet3, transmissão 60FPS fluida, envio de imagens no chat e zero burocracia.</p>
+    
+    <a href="/download/concord.exe" class="btn" download>
+      <span>⬇️ Baixar Instalador Windows (.exe)</span>
+      <span style="font-size: 11px; opacity: 0.8; background: rgba(0,0,0,0.2); padding: 2px 6px; border-radius: 4px;">16 KB</span>
+    </a>
+
+    <a href="/download/concord.deb" class="btn" download>
+      <span>🐧 Baixar Instalador Linux (.deb)</span>
+      <span style="font-size: 11px; opacity: 0.8; background: rgba(0,0,0,0.2); padding: 2px 6px; border-radius: 4px;">Debian / Ubuntu</span>
+    </a>
+
+    <a href="/download/app.zip" class="btn btn-secondary" download>
+      <span>📦 Baixar Versão Portátil Direta (.zip)</span>
+    </a>
+
+    <div class="features">
+      <div class="feature-item">🧠 <strong>IA DeepFilterNet3</strong></div>
+      <div class="feature-item">🖥️ <strong>Multi-Telas 60FPS</strong></div>
+      <div class="feature-item">📷 <strong>Fotos e Imagens</strong></div>
+      <div class="feature-item">⚡ <strong>Zero Cadastro</strong></div>
+    </div>
+  </div>
+</body>
+</html>

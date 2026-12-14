@@ -1,18 +1,26 @@
 # Imagem do servidor Concord (socket.io + LiveKit SFU) para rodar em Docker (ex.: ZimaOS)
-# O binário do LiveKit vem da imagem oficial; o server.js o encontra no PATH
+# O binário do LiveKit vem da imagem oficial; o concord-server o encontra no PATH
 FROM livekit/livekit-server:v1.13.10 AS livekit
 
-FROM node:20-alpine
-WORKDIR /app
+FROM rust:1-alpine AS build
+RUN apk add --no-cache musl-dev
+WORKDIR /src
+# Só o necessário para o servidor (o app desktop não entra na imagem)
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p concord-server \
+ && cp target/release/concord-server /concord-server
 
-# Só as dependências do servidor (o package.json raiz traz Electron/Vite, que não são necessários aqui)
-RUN npm init -y >/dev/null \
- && npm install --omit=dev --no-audit --no-fund \
-      express@^4.21.2 socket.io@^4.8.1 cors@^2.8.5 dotenv@^16.6.1 livekit-server-sdk@^2.19.1
-
+FROM alpine:3
+RUN apk add --no-cache tzdata
 COPY --from=livekit /livekit-server /usr/local/bin/livekit-server
-COPY server/ ./server/
+COPY --from=build /concord-server /usr/local/bin/concord-server
+# Downloads (version.json, ícone); no docker-compose essa pasta vira um volume
+COPY server/public/ /app/server/public/
 
-ENV NODE_ENV=production
+WORKDIR /app
+ENV CONCORD_DATA_DIR=/app/server
 EXPOSE 3456 7880 7881 7882/udp
-CMD ["node", "server/server.js"]
+CMD ["concord-server"]

@@ -27,9 +27,16 @@ echo 3. O arquivo "concord.exe" (16 KB) tambem esta
 echo    na raiz desta pasta pronto para voce enviar por WhatsApp/Discord!
 echo ========================================================
 echo.
-echo Iniciando servidor Node.js na porta %PORT%...
+echo Iniciando servidor na porta %PORT%...
 echo Pressione Ctrl+C para encerrar quando desejar.
 echo.
 
-node server/server.js
+REM Binario pronto (cargo build --release) ou compila e roda com o cargo
+if exist "server\concord-server.exe" (
+    server\concord-server.exe
+) else if exist "target\release\concord-server.exe" (
+    target\release\concord-server.exe
+) else (
+    cargo run --release -p concord-server
+)
 pause

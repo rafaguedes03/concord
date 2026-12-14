@@ -1,0 +1,27 @@
+[package]
+name = "concord-server"
+description = "Servidor do Concord: socket.io, página de download e LiveKit SFU"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = "0.8"
+chrono = "0.4.46"
+concord-protocol.workspace = true
+dotenvy = "0.15.7"
+hex = "0.4.3"
+livekit-api = { version = "0.12", default-features = false, features = ["access-token"] }
+rand = "0.10"
+serde.workspace = true
+serde_json.workspace = true
+socketioxide = { version = "0.19", features = ["state", "extensions"] }
+tokio.workspace = true
+tower-http = { version = "0.7", features = ["fs", "cors", "set-header"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+tokio-tungstenite = "0.29"
