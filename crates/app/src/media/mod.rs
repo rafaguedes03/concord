@@ -4,6 +4,8 @@ pub mod audio;
 mod denoise;
 pub mod session;
 pub mod sounds;
+pub mod system_audio;
+pub mod video;
 mod voice;
 
 use std::collections::{HashMap, HashSet};
@@ -101,6 +103,10 @@ pub enum MediaEvent {
     Speakers(Vec<String>),
     /// O microfone não abriu: a pessoa ainda ouve a call
     MicFailed(String),
+    /// A câmera parou sozinha (desconectada ou tomada por outro app)
+    CameraEnded(String),
+    /// A captura da tela acabou sozinha (ex.: a janela fechou)
+    ScreenEnded(String),
 }
 
 #[cfg(test)]

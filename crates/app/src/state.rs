@@ -66,6 +66,10 @@ pub struct Model {
     /// Mensagens do canal de texto aberto
     pub messages: Vec<ChatMessage>,
     pub speaking: HashSet<String>,
+    /// Transmissões que estou assistindo
+    pub watching: HashSet<String>,
+    /// Quem está assistindo a minha transmissão
+    pub stream_viewers: HashSet<String>,
     pub view: View,
     pub media: Option<MediaState>,
     pub update: Option<UpdateInfo>,
@@ -82,6 +86,8 @@ impl Default for Model {
             text_channel: None,
             messages: Vec::new(),
             speaking: HashSet::new(),
+            watching: HashSet::new(),
+            stream_viewers: HashSet::new(),
             view: View::Chat,
             media: None,
             update: None,
@@ -211,9 +217,34 @@ impl Model {
         self.voice_channel = Some(channel);
     }
 
+    /// Atualiza minha câmera/transmissão (em `me` e na lista de usuários)
+    pub fn set_my_video(&mut self, camera: Option<bool>, screen: Option<(bool, Option<String>)>) {
+        let Some(id) = self.my_id().map(str::to_string) else {
+            return;
+        };
+        if screen.as_ref().is_some_and(|(on, _)| !on) {
+            self.stream_viewers.clear();
+        }
+        let me = self.me.iter_mut();
+        let listed = self.users.iter_mut().filter(|u| u.id == id);
+        for u in me.chain(listed) {
+            if let Some(on) = camera {
+                u.is_camera_on = on;
+            }
+            if let Some((on, preset)) = &screen {
+                u.is_screen_sharing = *on;
+                if preset.is_some() {
+                    u.screen_preset = preset.clone();
+                }
+            }
+        }
+    }
+
     /// Limpa a call no cliente (sem depender do servidor responder)
     pub fn leave_voice_locally(&mut self) {
         self.voice_channel = None;
+        self.watching.clear();
+        self.stream_viewers.clear();
         if let Some(me) = &mut self.me {
             me.current_voice_channel = None;
             me.is_screen_sharing = false;
@@ -286,6 +317,8 @@ impl Model {
                 if let Some(id) = parse::<String>(data) {
                     self.users.retain(|u| u.id != id);
                     self.speaking.remove(&id);
+                    self.watching.remove(&id);
+                    self.stream_viewers.remove(&id);
                 }
             }
             events::CHANNEL_CREATED => {
@@ -332,10 +365,12 @@ impl Model {
                     user_id,
                     channel_id,
                 }) = parse(data)
-                    && self.in_voice_channel(&channel_id)
-                    && !is_me(&user_id)
                 {
-                    effects.push(Effect::Play(Sound::LeaveCall));
+                    self.watching.remove(&user_id);
+                    self.stream_viewers.remove(&user_id);
+                    if self.in_voice_channel(&channel_id) && !is_me(&user_id) {
+                        effects.push(Effect::Play(Sound::LeaveCall));
+                    }
                 }
             }
             events::USER_STATE_CHANGED => {
@@ -360,10 +395,11 @@ impl Model {
                 }
             }
             events::SCREEN_SHARE_STOPPED => {
-                if let Some(s) = parse::<ScreenShareStopped>(data)
-                    && let Some(u) = self.users.iter_mut().find(|u| u.id == s.user_id)
-                {
-                    u.is_screen_sharing = false;
+                if let Some(s) = parse::<ScreenShareStopped>(data) {
+                    self.watching.remove(&s.user_id);
+                    if let Some(u) = self.users.iter_mut().find(|u| u.id == s.user_id) {
+                        u.is_screen_sharing = false;
+                    }
                 }
             }
             events::STREAM_VIEWER_CHANGED => {
@@ -371,6 +407,11 @@ impl Model {
                 if let Some(v) = parse::<StreamViewerChanged>(data)
                     && self.me.as_ref().is_some_and(|m| m.is_screen_sharing)
                 {
+                    if v.watching {
+                        self.stream_viewers.insert(v.viewer_id);
+                    } else {
+                        self.stream_viewers.remove(&v.viewer_id);
+                    }
                     let sound = if v.watching {
                         Sound::JoinStream
                     } else {
@@ -606,6 +647,42 @@ mod tests {
             m.apply(events::STREAM_VIEWER_CHANGED, ev),
             vec![Effect::Play(Sound::JoinStream)]
         );
+        assert!(m.stream_viewers.contains("b"));
+        m.apply(
+            events::STREAM_VIEWER_CHANGED,
+            json!({ "viewerId": "b", "watching": false }),
+        );
+        assert!(m.stream_viewers.is_empty());
+        m.apply(
+            events::STREAM_VIEWER_CHANGED,
+            json!({ "viewerId": "b", "watching": true }),
+        );
+        // Parar a transmissão zera o contador
+        m.set_my_video(None, Some((false, None)));
+        assert!(m.stream_viewers.is_empty());
+        assert!(!m.users.iter().any(|u| u.is_screen_sharing));
+    }
+
+    #[test]
+    fn deixa_de_assistir_quando_a_transmissao_acaba() {
+        let mut m = joined_model();
+        m.watching.insert("b".into());
+        m.apply(events::SCREEN_SHARE_STOPPED, json!({ "userId": "b" }));
+        assert!(m.watching.is_empty());
+        m.watching.insert("b".into());
+        m.apply(events::USER_LEFT_SERVER, json!("b"));
+        assert!(m.watching.is_empty());
+    }
+
+    #[test]
+    fn minha_camera_vale_em_me_e_na_lista() {
+        let mut m = joined_model();
+        let id = m.my_id().unwrap().to_string();
+        m.set_my_video(Some(true), Some((true, Some("1080p60".into()))));
+        let listed = m.users.iter().find(|u| u.id == id).unwrap();
+        assert!(listed.is_camera_on && listed.is_screen_sharing);
+        assert_eq!(listed.screen_preset.as_deref(), Some("1080p60"));
+        assert!(m.me.as_ref().unwrap().is_camera_on);
     }
 
     #[test]

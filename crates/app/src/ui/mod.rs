@@ -10,13 +10,75 @@ mod server_sidebar;
 mod settings;
 pub mod theme;
 mod title_bar;
+mod video;
 mod voice_dock;
 pub mod widgets;
 
 use concord_protocol::{Channel, ChannelType};
 use egui::{CursorIcon, Pos2, ResizeDirection, ViewportCommand};
 
-use crate::{app::Concord, config::Settings, state::View};
+use crate::{
+    app::Concord,
+    config::Settings,
+    media::video::{ScreenSource, StreamPreset, preset},
+    state::View,
+};
+
+/// O que está em destaque na call
+#[derive(Debug, Clone, PartialEq)]
+pub enum Focus {
+    Stream(String),
+    User(String),
+}
+
+/// Seletor "Transmitir Sua Tela"
+pub struct ScreenPicker {
+    /// None enquanto a lista carrega
+    pub sources: Option<Vec<ScreenSource>>,
+    pub windows_tab: bool,
+    pub selected: Option<u64>,
+    pub preset: StreamPreset,
+    pub with_audio: bool,
+    /// Wayland: quem escolhe a tela é o portal do sistema
+    pub system_picker: bool,
+}
+
+impl Default for ScreenPicker {
+    fn default() -> Self {
+        Self {
+            sources: None,
+            windows_tab: false,
+            selected: None,
+            preset: preset("720p60"),
+            with_audio: false,
+            system_picker: false,
+        }
+    }
+}
+
+impl ScreenPicker {
+    pub fn set_sources(&mut self, sources: Vec<ScreenSource>) {
+        self.selected = sources
+            .iter()
+            .find(|s| !s.is_window)
+            .or(sources.first())
+            .map(|s| s.id);
+        self.sources = Some(sources);
+    }
+
+    pub fn selected_source(&self) -> Option<ScreenSource> {
+        let tab: Vec<_> = self
+            .sources
+            .iter()
+            .flatten()
+            .filter(|s| s.is_window == self.windows_tab)
+            .collect();
+        tab.iter()
+            .find(|s| Some(s.id) == self.selected)
+            .or(tab.first())
+            .map(|s| (*s).clone())
+    }
+}
 
 /// Estado só da interface (campos de formulário, modais abertos...)
 pub struct UiState {
@@ -39,6 +101,13 @@ pub struct UiState {
     pub chat_input: String,
     pub attached_image: Option<String>,
     pub scroll_chat_to_bottom: bool,
+
+    pub screen_picker: Option<ScreenPicker>,
+    pub focus: Option<Focus>,
+    pub fullscreen: bool,
+    pub videos: video::VideoTextures,
+    /// Câmeras disponíveis (lidas na primeira vez que o menu abre)
+    pub cameras: Option<Vec<String>>,
 }
 
 impl UiState {
@@ -59,6 +128,11 @@ impl UiState {
             chat_input: String::new(),
             attached_image: None,
             scroll_chat_to_bottom: false,
+            screen_picker: None,
+            focus: None,
+            fullscreen: false,
+            videos: Default::default(),
+            cameras: None,
         }
     }
 
@@ -76,8 +150,17 @@ impl UiState {
         self.create_error = None;
     }
 
-    fn any_modal_open(&self) -> bool {
-        self.connect_open
+    /// Câmera em destaque (recebe a melhor qualidade)
+    pub fn focused_camera(&self) -> Option<&str> {
+        match &self.focus {
+            Some(Focus::User(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn any_modal_open(&self) -> bool {
+        self.screen_picker.is_some()
+            || self.connect_open
             || self.create_open
             || self.settings.is_some()
             || self.confirm_delete.is_some()
@@ -127,14 +210,25 @@ pub fn draw(ui: &mut egui::Ui, app: &mut Concord) {
     let ctx = ui.ctx().clone();
     app.images.begin_frame(&ctx);
 
+    let in_call = app.model.view == View::Call && app.model.voice_channel.is_some();
+    // Tela cheia: só o vídeo em destaque
+    if app.ui.fullscreen && !(in_call && app.ui.focus.is_some()) {
+        app.ui.fullscreen = false;
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+    }
+    if app.ui.fullscreen {
+        egui::CentralPanel::no_frame().show(ui, |ui| call_view::show_fullscreen(ui, app));
+        dialogs::show(&ctx, app);
+        app.images.end_frame();
+        return;
+    }
+
     title_bar::show(ui, app);
     if app.model.update.is_some() {
         title_bar::update_banner(ui, app);
     }
     server_sidebar::show(ui, app);
     channel_sidebar::show(ui, app);
-
-    let in_call = app.model.view == View::Call && app.model.voice_channel.is_some();
     egui::CentralPanel::no_frame().show(ui, |ui| {
         if in_call {
             call_view::show(ui, app);

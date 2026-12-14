@@ -8,7 +8,11 @@ use super::{
     theme::*,
     widgets::{self, Tone},
 };
-use crate::{app::Concord, config::DEFAULT_SERVER};
+use crate::{
+    app::Concord,
+    config::DEFAULT_SERVER,
+    media::{system_audio, video},
+};
 
 const LOGO_PNG: &[u8] = include_bytes!("../../assets/logo-mark.png");
 
@@ -24,6 +28,9 @@ pub fn show(ctx: &egui::Context, app: &mut Concord) {
     }
     if app.ui.viewing_image.is_some() {
         image_viewer(ctx, app);
+    }
+    if app.ui.screen_picker.is_some() {
+        screen_picker(ctx, app);
     }
     // Aviso por último: fica por cima dos outros
     if app.ui.alert.is_some() {
@@ -437,4 +444,268 @@ fn image_viewer(ctx: &egui::Context, app: &mut Concord) {
     if close || resp.should_close() {
         app.ui.viewing_image = None;
     }
+}
+
+/// "Transmitir Sua Tela": preset, tela ou janela e áudio do sistema
+fn screen_picker(ctx: &egui::Context, app: &mut Concord) {
+    let Some(mut picker) = app.ui.screen_picker.take() else {
+        return;
+    };
+    let mut close = false;
+    let mut start = false;
+    let system_picker = picker.system_picker;
+    let resp = modal("screen_picker").show(ctx, |ui| {
+        ui.set_width(560.0);
+        egui::Frame::new()
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icon::MONITOR).size(20.0).color(PRIMARY));
+                    ui.label(RichText::new("Transmitir Sua Tela").size(17.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if widgets::flat_icon(
+                            ui,
+                            icon::X,
+                            18.0,
+                            ON_SURFACE_VARIANT,
+                            ON_SURFACE,
+                            "Fechar",
+                        )
+                        .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        ui.separator();
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icon::LIGHTNING).size(13.0).color(SECONDARY));
+                    ui.label(widgets::section_label("Resolução e Taxa de Quadros (FPS)"));
+                });
+                ui.columns(3, |cols| {
+                    for (col, (p, note)) in cols.iter_mut().zip(video::STREAM_PRESETS.iter().zip([
+                        "Economia",
+                        "Fluidez (Recomendado)",
+                        "Full HD Máxima Nitidez",
+                    ])) {
+                        let selected = picker.preset == *p;
+                        let r = egui::Frame::new()
+                            .fill(if selected {
+                                alpha(SECONDARY_CONTAINER, 0.3)
+                            } else {
+                                SURFACE_LOWEST
+                            })
+                            .stroke(Stroke::new(
+                                1.5,
+                                if selected {
+                                    SECONDARY
+                                } else {
+                                    alpha(OUTLINE_VARIANT, 0.8)
+                                },
+                            ))
+                            .corner_radius(8)
+                            .inner_margin(egui::Margin::same(8))
+                            .show(col, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.vertical_centered(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    let res = if p.height == 1080 { "1080p" } else { "720p" };
+                                    ui.label(RichText::new(res).size(13.0).strong());
+                                    ui.label(
+                                        RichText::new(format!("{} FPS", p.fps))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(if p.fps == 60 {
+                                                SECONDARY
+                                            } else {
+                                                ON_SURFACE_VARIANT
+                                            }),
+                                    );
+                                    ui.label(
+                                        RichText::new(note).size(10.0).color(ON_SURFACE_VARIANT),
+                                    );
+                                });
+                            });
+                        let click = r.response.interact(Sense::click());
+                        if click.hovered() {
+                            col.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if click.clicked() {
+                            picker.preset = *p;
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+                if system_picker {
+                    ui.label(
+                        RichText::new(
+                            "O sistema vai perguntar qual tela ou janela você quer compartilhar.",
+                        )
+                        .size(12.5)
+                        .color(ON_SURFACE_VARIANT),
+                    );
+                } else {
+                    source_list(ui, &mut picker);
+                }
+
+                ui.add_space(4.0);
+                let audio = system_audio::supported();
+                ui.add_enabled_ui(audio, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(
+                            &mut picker.with_audio,
+                            "Compartilhar áudio do sistema/jogos",
+                        );
+                        let note = if audio {
+                            "Sem o som do próprio Concord"
+                        } else {
+                            "Disponível só no Windows"
+                        };
+                        ui.label(RichText::new(note).size(11.0).color(ON_SURFACE_VARIANT));
+                    });
+                });
+            });
+        ui.separator();
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ready = system_picker || picker.selected_source().is_some();
+                    if widgets::text_button(
+                        ui,
+                        &format!("{}  Transmitir", icon::SCREENCAST),
+                        Tone::Primary,
+                        ready,
+                    )
+                    .clicked()
+                    {
+                        start = true;
+                    }
+                    if widgets::text_button(ui, "Cancelar", Tone::Neutral, true).clicked() {
+                        close = true;
+                    }
+                });
+            });
+    });
+    if start {
+        let source = picker.selected_source();
+        let with_audio = picker.with_audio && system_audio::supported();
+        app.start_screen_share(source, picker.preset, with_audio);
+    } else if !close && !resp.should_close() {
+        app.ui.screen_picker = Some(picker);
+    }
+}
+
+fn source_list(ui: &mut egui::Ui, picker: &mut crate::ui::ScreenPicker) {
+    let Some(sources) = picker.sources.clone() else {
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().color(SECONDARY));
+            ui.label(
+                RichText::new("Procurando telas e janelas...")
+                    .size(12.5)
+                    .color(ON_SURFACE_VARIANT),
+            );
+        });
+        return;
+    };
+    let screens = sources.iter().filter(|s| !s.is_window).count();
+    let windows = sources.len() - screens;
+    ui.horizontal(|ui| {
+        for (is_window, glyph, label, n) in [
+            (false, icon::MONITOR, "Telas Inteiras", screens),
+            (true, icon::APP_WINDOW, "Janelas", windows),
+        ] {
+            let active = picker.windows_tab == is_window;
+            let text = RichText::new(format!("{glyph} {label} ({n})"))
+                .size(13.0)
+                .strong()
+                .color(if active {
+                    SECONDARY
+                } else {
+                    ON_SURFACE_VARIANT
+                });
+            if ui.selectable_label(active, text).clicked() && !active {
+                picker.windows_tab = is_window;
+                picker.selected = sources
+                    .iter()
+                    .find(|s| s.is_window == is_window)
+                    .map(|s| s.id);
+            }
+        }
+    });
+    let current = picker.selected_source().map(|s| s.id);
+    egui::ScrollArea::vertical()
+        .max_height(220.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let tab: Vec<_> = sources
+                .iter()
+                .filter(|s| s.is_window == picker.windows_tab)
+                .collect();
+            if tab.is_empty() {
+                ui.label(
+                    RichText::new("Nada para mostrar aqui.")
+                        .size(12.5)
+                        .color(ON_SURFACE_VARIANT),
+                );
+            }
+            for s in tab {
+                let selected = current == Some(s.id);
+                let r = egui::Frame::new()
+                    .fill(if selected {
+                        alpha(SECONDARY_CONTAINER, 0.25)
+                    } else {
+                        SURFACE_LOW
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if selected {
+                            SECONDARY
+                        } else {
+                            alpha(OUTLINE_VARIANT, 0.5)
+                        },
+                    ))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let glyph = if s.is_window {
+                                icon::APP_WINDOW
+                            } else {
+                                icon::MONITOR
+                            };
+                            ui.label(RichText::new(glyph).size(16.0).color(if selected {
+                                SECONDARY
+                            } else {
+                                ON_SURFACE_VARIANT
+                            }));
+                            widgets::truncated(ui, RichText::new(&s.title).size(12.5));
+                            if selected {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(icon::CHECK_CIRCLE)
+                                                .size(16.0)
+                                                .color(SECONDARY),
+                                        );
+                                    },
+                                );
+                            }
+                        });
+                    });
+                let click = r.response.interact(Sense::click());
+                if click.clicked() {
+                    picker.selected = Some(s.id);
+                }
+                ui.add_space(2.0);
+            }
+        });
 }

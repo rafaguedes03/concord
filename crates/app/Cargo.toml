@@ -23,6 +23,7 @@ futures-util = "0.3.34"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 livekit = { version = "0.13", features = ["rustls-tls-webpki-roots"] }
 ndarray = "0.17"
+nokhwa = { version = "0.10", features = ["input-native"] }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 rfd = "0.18"
@@ -39,3 +40,6 @@ url = "2.5.9"
 axum = "0.8"
 concord-server = { path = "../server" }
 egui_kittest = { version = "0.38", features = ["wgpu"] }
+
+[target."cfg(windows)".dependencies]
+wasapi = "0.28"

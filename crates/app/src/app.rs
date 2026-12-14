@@ -17,6 +17,7 @@ use crate::{
         self, MediaEvent, NoiseSettings,
         audio::{Mixer, StreamThread},
         session::{self, ConnectParams, MediaSession},
+        video::{self, Repaint, ScreenSource, StreamPreset, VideoFrames},
     },
     net::socketio::{SocketEvent, SocketIo},
     state::{Effect, MediaState, Model, Sound, View},
@@ -66,6 +67,17 @@ pub enum AppEvent {
         attempt: u32,
     },
     OutputReady(Result<StreamThread, String>),
+    CameraStarted {
+        generation: u64,
+        result: Result<(), String>,
+    },
+    ScreenStarted {
+        generation: u64,
+        preset: StreamPreset,
+        with_audio: bool,
+        result: Result<bool, String>,
+    },
+    ScreenSources(Vec<ScreenSource>),
     Alert(String),
     VersionChecked(VersionInfo),
     ChatImage(String),
@@ -95,6 +107,16 @@ impl Notifier {
 
     pub fn set_context(&self, ctx: &egui::Context) {
         let _ = self.ctx.set(ctx.clone());
+    }
+
+    /// Pede um quadro novo (usado pelos vídeos a cada quadro recebido)
+    pub fn repainter(&self) -> Repaint {
+        let ctx = self.ctx.clone();
+        Arc::new(move || {
+            if let Some(ctx) = ctx.get() {
+                ctx.request_repaint();
+            }
+        })
     }
 
     pub fn send(&self, event: AppEvent) {
@@ -130,6 +152,10 @@ pub struct Concord {
     media: Option<MediaSession>,
     /// Muda a cada conexão/desconexão de mídia: eventos de sessões antigas são ignorados
     media_generation: u64,
+    /// Últimos quadros de cada vídeo da call (remotos e prévias locais)
+    pub frames: VideoFrames,
+    camera_busy: bool,
+    screen_busy: bool,
 }
 
 impl Concord {
@@ -161,6 +187,9 @@ impl Concord {
             sounds: HashMap::new(),
             media: None,
             media_generation: 0,
+            frames: VideoFrames::default(),
+            camera_busy: false,
+            screen_busy: false,
         };
         // Com apelido salvo, entra direto (como o app antigo)
         if !app.settings.nickname.is_empty() {
@@ -262,6 +291,20 @@ impl Concord {
                 match result {
                     Ok(output) => self.output = Some(output),
                     Err(err) => tracing::error!("[Áudio] Saída de áudio indisponível: {err}"),
+                }
+            }
+            AppEvent::CameraStarted { generation, result } => {
+                self.on_camera_started(generation, result)
+            }
+            AppEvent::ScreenStarted {
+                generation,
+                preset,
+                with_audio,
+                result,
+            } => self.on_screen_started(generation, preset, with_audio, result),
+            AppEvent::ScreenSources(sources) => {
+                if let Some(picker) = &mut self.ui.screen_picker {
+                    picker.set_sources(sources);
                 }
             }
             AppEvent::Alert(msg) => self.alert(msg),
@@ -740,6 +783,8 @@ impl Concord {
         let noise = NoiseSettings::from_settings(&self.settings);
         let mic_device = self.settings.mic_device.clone();
         let mixer = self.mixer.clone();
+        let frames = self.frames.clone();
+        let repaint = self.notifier.repainter();
         let notifier = self.notifier.clone();
         let events = notifier.clone();
         let notify: session::Notify =
@@ -780,6 +825,8 @@ impl Concord {
                     noise,
                     mic_device,
                     open_mic: !cfg!(test),
+                    frames,
+                    repaint,
                 };
                 session::connect(params, mixer, notify)
                     .await
@@ -820,6 +867,11 @@ impl Concord {
                 session.set_muted(self.model.me.as_ref().is_some_and(|m| m.is_muted));
                 self.mixer.lock().unwrap().volumes.deafened =
                     self.model.me.as_ref().is_some_and(|m| m.is_deafened);
+                // Numa reconexão, volta a assistir o que assistia
+                for id in &self.model.watching {
+                    session.set_watching(id, true);
+                }
+                session.set_focus(self.ui.focused_camera());
                 self.media = Some(session);
                 self.model.media = Some(MediaState::Connected);
                 tracing::info!("[App] Mídia conectada via LiveKit SFU");
@@ -850,6 +902,20 @@ impl Concord {
             MediaEvent::Reconnecting => self.model.media = Some(MediaState::Reconnecting),
             MediaEvent::Reconnected => self.model.media = Some(MediaState::Connected),
             MediaEvent::MicFailed(err) => tracing::error!("[App] Erro ao acessar microfone: {err}"),
+            MediaEvent::CameraEnded(reason) => {
+                tracing::warn!("[App] Câmera encerrada: {reason}");
+                if let Some(media) = &self.media {
+                    self.spawn(media.stop_camera());
+                }
+                self.mark_camera_stopped();
+            }
+            MediaEvent::ScreenEnded(reason) => {
+                tracing::warn!("[App] Transmissão encerrada: {reason}");
+                if let Some(media) = &self.media {
+                    self.spawn(media.stop_screen());
+                }
+                self.mark_screen_stopped();
+            }
             MediaEvent::Disconnected(reason) => {
                 // O SDK desistiu: busca um token novo e entra de novo na sala
                 let Some(channel) = self.model.voice_channel.clone() else {
@@ -890,6 +956,294 @@ impl Concord {
             self.spawn(session.close());
         }
         self.model.speaking.clear();
+        // Câmera e transmissão acabam junto com a sala
+        self.camera_busy = false;
+        self.screen_busy = false;
+        self.mark_camera_stopped();
+        self.mark_screen_stopped();
+        self.frames.clear();
+    }
+
+    fn media_notify(&self) -> session::Notify {
+        let generation = self.media_generation;
+        let notifier = self.notifier.clone();
+        Arc::new(move |event| notifier.send(AppEvent::Media { generation, event }))
+    }
+
+    // ==================== Vídeo ====================
+
+    pub fn camera_on(&self) -> bool {
+        self.model.me.as_ref().is_some_and(|m| m.is_camera_on)
+    }
+
+    pub fn screen_sharing(&self) -> bool {
+        self.model.me.as_ref().is_some_and(|m| m.is_screen_sharing)
+    }
+
+    pub fn camera_busy(&self) -> bool {
+        self.camera_busy
+    }
+
+    /// Liga/desliga a câmera (720p 30 FPS com simulcast)
+    pub fn toggle_camera(&mut self) {
+        if self.model.voice_channel.is_none() || self.camera_busy {
+            return;
+        }
+        let Some(media) = &self.media else {
+            self.alert("Erro ao ligar a câmera: a conexão de voz/vídeo (LiveKit) não está ativa");
+            return;
+        };
+        if self.camera_on() {
+            self.spawn(media.stop_camera());
+            self.mark_camera_stopped();
+            return;
+        }
+        let start = media.start_camera(self.settings.camera_device.clone(), self.media_notify());
+        self.camera_busy = true;
+        let generation = self.media_generation;
+        let notifier = self.notifier.clone();
+        self.spawn(async move {
+            let result = start.await.map_err(|e| format!("{e:#}"));
+            notifier.send(AppEvent::CameraStarted { generation, result });
+        });
+    }
+
+    fn on_camera_started(&mut self, generation: u64, result: Result<(), String>) {
+        if generation != self.media_generation {
+            return;
+        }
+        self.camera_busy = false;
+        match result {
+            Ok(()) => {
+                self.model.set_my_video(Some(true), None);
+                if let Some(s) = self.socket() {
+                    s.emit(events::UPDATE_USER_STATE, json!({ "isCameraOn": true }));
+                }
+            }
+            Err(err) => {
+                tracing::error!("[App] Falha ao ligar a câmera: {err}");
+                self.alert(camera_error_message(&err));
+            }
+        }
+    }
+
+    fn mark_camera_stopped(&mut self) {
+        if !self.camera_on() {
+            return;
+        }
+        self.model.set_my_video(Some(false), None);
+        if let Some(s) = self.socket()
+            && self.model.connected
+        {
+            s.emit(events::UPDATE_USER_STATE, json!({ "isCameraOn": false }));
+        }
+    }
+
+    /// Troca a câmera (ao vivo se estiver ligada)
+    pub fn set_camera_device(&mut self, device: Option<String>) {
+        self.settings.camera_device = device;
+        self.settings.save();
+        if self.camera_on()
+            && !self.camera_busy
+            && let Some(media) = &self.media
+        {
+            let start =
+                media.start_camera(self.settings.camera_device.clone(), self.media_notify());
+            self.camera_busy = true;
+            let generation = self.media_generation;
+            let notifier = self.notifier.clone();
+            self.spawn(async move {
+                let result = start.await.map_err(|e| format!("{e:#}"));
+                notifier.send(AppEvent::CameraStarted { generation, result });
+            });
+        }
+    }
+
+    /// Botão de transmitir: abre o seletor (ou para a transmissão atual)
+    pub fn toggle_screen_share(&mut self) {
+        if self.model.voice_channel.is_none() {
+            self.alert("Entre em um canal de voz antes de compartilhar a tela!");
+            return;
+        }
+        if self.screen_sharing() {
+            self.stop_screen_share();
+            return;
+        }
+        if self.screen_busy {
+            return;
+        }
+        let system_picker = video::uses_system_picker();
+        self.ui.screen_picker = Some(crate::ui::ScreenPicker {
+            system_picker,
+            ..Default::default()
+        });
+        if !system_picker {
+            let notifier = self.notifier.clone();
+            self.rt.spawn_blocking(move || {
+                notifier.send(AppEvent::ScreenSources(video::list_sources()));
+            });
+        }
+    }
+
+    pub fn start_screen_share(
+        &mut self,
+        source: Option<ScreenSource>,
+        preset: StreamPreset,
+        with_audio: bool,
+    ) {
+        let Some(media) = &self.media else {
+            self.alert(
+                "Erro ao compartilhar tela: a conexão de voz/vídeo (LiveKit) não está ativa",
+            );
+            return;
+        };
+        let start = media.start_screen(source, preset, with_audio, self.media_notify());
+        self.screen_busy = true;
+        let generation = self.media_generation;
+        let notifier = self.notifier.clone();
+        self.spawn(async move {
+            let result = start.await.map_err(|e| format!("{e:#}"));
+            notifier.send(AppEvent::ScreenStarted {
+                generation,
+                preset,
+                with_audio,
+                result,
+            });
+        });
+    }
+
+    fn on_screen_started(
+        &mut self,
+        generation: u64,
+        preset: StreamPreset,
+        with_audio: bool,
+        result: Result<bool, String>,
+    ) {
+        if generation != self.media_generation {
+            return;
+        }
+        self.screen_busy = false;
+        match result {
+            Ok(audio_ok) => {
+                self.model
+                    .set_my_video(None, Some((true, Some(preset.key.to_string()))));
+                self.play(Sound::StreamStarted);
+                self.model.view = View::Call;
+                if let (Some(s), Some(channel)) = (self.socket(), &self.model.voice_channel) {
+                    s.emit(
+                        events::START_SCREEN_SHARE,
+                        json!({
+                            "channelId": channel.id,
+                            "preset": preset.key,
+                            "width": preset.width,
+                            "height": preset.height,
+                            "fps": preset.fps,
+                        }),
+                    );
+                    s.emit(
+                        events::UPDATE_USER_STATE,
+                        json!({ "isScreenSharing": true }),
+                    );
+                }
+                if with_audio && !audio_ok {
+                    self.alert("A transmissão começou, mas sem o áudio do sistema.");
+                }
+            }
+            Err(err) => {
+                tracing::error!("[App] Falha ao iniciar compartilhamento de tela: {err}");
+                self.alert(format!("Erro ao compartilhar tela: {err}"));
+            }
+        }
+    }
+
+    pub fn stop_screen_share(&mut self) {
+        if let Some(media) = &self.media {
+            self.spawn(media.stop_screen());
+        }
+        self.mark_screen_stopped();
+    }
+
+    fn mark_screen_stopped(&mut self) {
+        if !self.screen_sharing() {
+            return;
+        }
+        self.model.set_my_video(None, Some((false, None)));
+        if let Some(s) = self.socket()
+            && self.model.connected
+        {
+            let channel_id = self.model.voice_channel.as_ref().map(|c| c.id.clone());
+            s.emit(
+                events::STOP_SCREEN_SHARE,
+                json!({ "channelId": channel_id }),
+            );
+            s.emit(
+                events::UPDATE_USER_STATE,
+                json!({ "isScreenSharing": false }),
+            );
+        }
+    }
+
+    /// A própria transmissão é sempre prévia local; as dos outros só baixam depois de "Assistir"
+    pub fn is_watching(&self, user_id: &str) -> bool {
+        self.model.my_id() == Some(user_id) || self.model.watching.contains(user_id)
+    }
+
+    pub fn set_watching(&mut self, user_id: &str, watching: bool) {
+        if watching == self.is_watching(user_id) {
+            return;
+        }
+        self.play(if watching {
+            Sound::JoinStream
+        } else {
+            Sound::LeaveStream
+        });
+        if watching {
+            self.model.watching.insert(user_id.to_string());
+        } else {
+            self.model.watching.remove(user_id);
+        }
+        if let Some(media) = &self.media {
+            media.set_watching(user_id, watching);
+        }
+        // Avisa quem transmite (ele ouve o som de espectador entrando/saindo)
+        if let Some(s) = self.socket() {
+            s.emit(
+                events::STREAM_WATCH,
+                json!({ "sharerId": user_id, "watching": watching }),
+            );
+        }
+    }
+
+    /// Volume do áudio da transmissão de alguém (0 a 200 %) e se está mutado
+    pub fn stream_volume(&self, user_id: &str) -> (u16, bool) {
+        let m = self.mixer.lock().unwrap();
+        (
+            m.volumes.stream.get(user_id).copied().unwrap_or(100),
+            m.volumes.stream_muted.contains(user_id),
+        )
+    }
+
+    pub fn set_stream_volume(&self, user_id: &str, volume: u16) {
+        self.mixer
+            .lock()
+            .unwrap()
+            .volumes
+            .stream
+            .insert(user_id.to_string(), volume.min(200));
+    }
+
+    pub fn toggle_stream_mute(&self, user_id: &str) {
+        let mut m = self.mixer.lock().unwrap();
+        if !m.volumes.stream_muted.remove(user_id) {
+            m.volumes.stream_muted.insert(user_id.to_string());
+        }
+    }
+
+    /// Câmera em destaque (recebe a camada de maior qualidade)
+    pub fn focus_changed(&self) {
+        if let Some(media) = &self.media {
+            media.set_focus(self.ui.focused_camera());
+        }
     }
 
     // ==================== Áudio ====================
@@ -1107,6 +1461,19 @@ impl Concord {
         if let Some(s) = self.socket.take() {
             s.disconnect();
         }
+    }
+}
+
+fn camera_error_message(err: &str) -> String {
+    let lower = err.to_lowercase();
+    if lower.contains("nenhuma câmera") {
+        "Nenhuma câmera encontrada. Conecte uma câmera ou escolha outra nas configurações.".into()
+    } else if lower.contains("denied") || lower.contains("negado") || lower.contains("0x80070005") {
+        "O acesso à câmera foi bloqueado. No Windows, verifique Configurações > Privacidade e segurança > \
+         Câmera e permita o acesso para aplicativos da área de trabalho."
+            .into()
+    } else {
+        format!("Erro ao ligar a câmera: {err}")
     }
 }
 

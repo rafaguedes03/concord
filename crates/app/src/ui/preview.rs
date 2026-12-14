@@ -190,3 +190,91 @@ fn preview_criar_canal() {
     app.ui.open_create(ChannelType::Voice);
     render("criar-canal", app);
 }
+
+/// Quadro de vídeo de exemplo (degradê com uma faixa clara)
+fn fake_frame(
+    app: &Concord,
+    id: &str,
+    kind: crate::media::video::VideoKind,
+    w: u32,
+    h: u32,
+    tint: [u8; 3],
+) {
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let band = if (y * 8 / h).is_multiple_of(3) { 50 } else { 0 };
+            rgba.extend_from_slice(&[
+                (tint[0] as u32 * x / w + band) as u8,
+                (tint[1] as u32 * y / h + band) as u8,
+                (tint[2] as u32 + band).min(255) as u8,
+                255,
+            ]);
+        }
+    }
+    app.frames.put(&(id.to_string(), kind), w, h, rgba);
+}
+
+fn call_with_video(rt: &tokio::runtime::Runtime) -> Concord {
+    use crate::media::video::VideoKind;
+    let mut app = populated(rt);
+    app.model.view = View::Call;
+    app.model.set_my_video(Some(true), None);
+    for u in app.model.users.iter_mut() {
+        match u.id.as_str() {
+            "ana" => u.is_camera_on = true,
+            "bia" => u.screen_preset = Some("1080p60".into()),
+            _ => {}
+        }
+    }
+    fake_frame(&app, "me", VideoKind::Camera, 640, 360, [200, 60, 120]);
+    fake_frame(&app, "ana", VideoKind::Camera, 640, 480, [40, 200, 180]);
+    fake_frame(&app, "bia", VideoKind::Screen, 1920, 1080, [230, 160, 40]);
+    app
+}
+
+#[test]
+#[ignore = "precisa de GPU; gera PNGs"]
+fn preview_chamada_video() {
+    let rt = runtime();
+    render("chamada-video", call_with_video(&rt));
+}
+
+#[test]
+#[ignore = "precisa de GPU; gera PNGs"]
+fn preview_chamada_destaque() {
+    let rt = runtime();
+    let mut app = call_with_video(&rt);
+    app.model.watching.insert("bia".into());
+    app.ui.focus = Some(super::Focus::Stream("bia".into()));
+    render("chamada-destaque", app);
+}
+
+#[test]
+#[ignore = "precisa de GPU; gera PNGs"]
+fn preview_transmitir() {
+    use crate::media::video::ScreenSource;
+    let rt = runtime();
+    let mut app = populated(&rt);
+    app.model.view = View::Call;
+    let mut picker = super::ScreenPicker::default();
+    picker.set_sources(vec![
+        ScreenSource {
+            id: 1,
+            title: "Tela 1".into(),
+            is_window: false,
+        },
+        ScreenSource {
+            id: 2,
+            title: "Tela 2".into(),
+            is_window: false,
+        },
+        ScreenSource {
+            id: 10,
+            title: "Firefox".into(),
+            is_window: true,
+        },
+    ]);
+    app.ui.screen_picker = Some(picker);
+    render("transmitir", app);
+}

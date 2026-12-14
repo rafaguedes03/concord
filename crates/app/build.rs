@@ -26,4 +26,12 @@ fn main() {
             format!("{host}:{port}")
         });
     println!("cargo:rustc-env=CONCORD_DEFAULT_SERVER={address}");
+
+    // O capturador de tela do libwebrtc (portal do Wayland/PipeWire) usa a glib,
+    // mas o webrtc-sys só inclui os headers dela
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        for lib in ["gio-2.0", "gobject-2.0", "glib-2.0"] {
+            println!("cargo:rustc-link-lib=dylib={lib}");
+        }
+    }
 }
