@@ -371,27 +371,58 @@ pub fn capture_screen(
 // ==================== Câmera ====================
 
 pub fn list_cameras() -> Vec<String> {
-    nokhwa::query(nokhwa::utils::ApiBackend::Auto)
-        .map(|list| list.into_iter().map(|c| c.human_name()).collect())
-        .unwrap_or_default()
+    let mut names: Vec<String> = nokhwa::query(nokhwa::utils::ApiBackend::Auto)
+        .map(|list| {
+            sorted_cameras(list)
+                .into_iter()
+                .map(|c| c.human_name())
+                .collect()
+        })
+        .unwrap_or_default();
+    // No Linux cada câmera aparece duas vezes (/dev/videoN de imagem e de metadados)
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|n| seen.insert(n.clone()));
+    names
+}
+
+/// Câmeras em ordem de índice (no Linux o nokhwa as devolve na ordem do diretório)
+fn sorted_cameras(mut list: Vec<nokhwa::utils::CameraInfo>) -> Vec<nokhwa::utils::CameraInfo> {
+    list.sort_by_key(|c| match c.index() {
+        nokhwa::utils::CameraIndex::Index(i) => (0, *i, String::new()),
+        nokhwa::utils::CameraIndex::String(s) => (1, 0, s.clone()),
+    });
+    list
 }
 
 fn open_camera(device: Option<&str>) -> anyhow::Result<nokhwa::Camera> {
+    use nokhwa::utils::ApiBackend;
+    let cameras = sorted_cameras(nokhwa::query(ApiBackend::Auto).context("listar câmeras")?);
+    if cameras.is_empty() {
+        return Err(anyhow!("nenhuma câmera encontrada"));
+    }
+    // A escolhida primeiro; o nome se repete nos nós de metadados, que não abrem
+    // (sem formato de imagem), então tenta cada nó e fica com o primeiro que funciona
+    let (preferred, others): (Vec<_>, Vec<_>) = cameras
+        .iter()
+        .partition(|c| device.is_none_or(|name| c.human_name() == name));
+    let mut last_err = None;
+    for info in preferred.into_iter().chain(others) {
+        match open_camera_index(info.index()) {
+            Ok(camera) => return Ok(camera),
+            Err(err) => {
+                tracing::debug!("[Câmera] {} ({}): {err:#}", info.human_name(), info.index());
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("câmera sem formato utilizável")))
+        .context("abrir a câmera")
+}
+
+fn open_camera_index(index: &nokhwa::utils::CameraIndex) -> anyhow::Result<nokhwa::Camera> {
     use nokhwa::{
         pixel_format::RgbFormat,
-        utils::{
-            ApiBackend, CameraFormat, CameraIndex, FrameFormat, RequestedFormat,
-            RequestedFormatType, Resolution,
-        },
-    };
-    let cameras = nokhwa::query(ApiBackend::Auto).context("listar câmeras")?;
-    let info = device
-        .and_then(|name| cameras.iter().find(|c| c.human_name() == name))
-        .or_else(|| cameras.first())
-        .ok_or_else(|| anyhow!("nenhuma câmera encontrada"))?;
-    let index = match info.index() {
-        CameraIndex::Index(i) => CameraIndex::Index(*i),
-        CameraIndex::String(s) => CameraIndex::String(s.clone()),
+        utils::{CameraFormat, FrameFormat, RequestedFormat, RequestedFormatType, Resolution},
     };
     // 720p30 no formato que a câmera tiver (MJPEG primeiro: YUYV em 720p costuma
     // cair para 10 FPS por limite do USB); sem nada parecido, o que ela oferecer
@@ -404,7 +435,10 @@ fn open_camera(device: Option<&str>) -> anyhow::Result<nokhwa::Camera> {
                 CAMERA_FPS,
             ))
         })
-        .chain([RequestedFormatType::None]);
+        .chain([
+            RequestedFormatType::HighestResolution(Resolution::new(CAMERA_WIDTH, CAMERA_HEIGHT)),
+            RequestedFormatType::None,
+        ]);
     let mut last_err = None;
     for kind in wanted {
         let format = RequestedFormat::new::<RgbFormat>(kind);
@@ -419,7 +453,6 @@ fn open_camera(device: Option<&str>) -> anyhow::Result<nokhwa::Camera> {
     Err(last_err
         .map(anyhow::Error::from)
         .unwrap_or_else(|| anyhow!("câmera sem formato utilizável")))
-    .context("abrir a câmera")
 }
 
 /// Lê a câmera e entrega à fonte do LiveKit (e à prévia local)

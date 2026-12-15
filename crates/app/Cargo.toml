@@ -21,7 +21,7 @@ egui-phosphor = { version = "0.15", default-features = false, features = ["fill"
 egui_extras = { version = "0.38", default-features = false, features = ["image"] }
 futures-util = "0.3.34"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
-livekit = { version = "0.13", features = ["rustls-tls-webpki-roots"] }
+livekit = { version = "0.13", features = ["rustls-tls-webpki-roots", "glib-main-loop"] }
 ndarray = "0.17"
 nokhwa = { version = "0.10", features = ["input-native"] }
 rand = "0.10"

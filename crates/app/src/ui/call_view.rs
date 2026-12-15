@@ -173,18 +173,19 @@ fn header(ui: &mut egui::Ui, app: &mut Concord, channel_name: &str) {
 }
 
 fn live_badge(ui: &mut egui::Ui) {
-    egui::Frame::new()
-        .fill(PRIMARY)
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new("AO VIVO")
-                    .size(10.0)
-                    .strong()
-                    .color(ON_PRIMARY),
-            );
-        });
+    // Desenhado com tamanho fixo: um Frame dentro de horizontal_centered estica até a
+    // altura da barra inteira
+    let galley = ui.painter().layout_no_wrap(
+        "AO VIVO".into(),
+        egui::FontId::proportional(10.0),
+        ON_PRIMARY,
+    );
+    let size = galley.size() + egui::vec2(12.0, 4.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(4), PRIMARY);
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, ON_PRIMARY);
 }
 
 fn controls(ui: &mut egui::Ui, app: &mut Concord) {
