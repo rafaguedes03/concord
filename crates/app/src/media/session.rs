@@ -97,6 +97,9 @@ pub struct MediaSession {
     screen: Slot,
     /// Câmera em destaque (camada alta); as outras recebem a média
     focused: Arc<Mutex<Option<String>>>,
+    /// Runtime da sessão: o SDK do LiveKit faz `tokio::spawn` dentro de chamadas síncronas
+    /// (mute, assinatura, qualidade), que vêm da thread da UI
+    rt: tokio::runtime::Handle,
 }
 
 fn camera_quality(identity: &str, focused: &Option<String>) -> VideoQuality {
@@ -453,6 +456,7 @@ pub async fn connect(
     };
 
     Ok(MediaSession {
+        rt: tokio::runtime::Handle::current(),
         identity: room.local_participant().identity().to_string(),
         room,
         mic,
@@ -479,6 +483,7 @@ impl std::fmt::Debug for MediaSession {
 
 impl MediaSession {
     pub fn set_muted(&self, muted: bool) {
+        let _rt = self.rt.enter();
         if let Some(mic) = &self.mic {
             if muted {
                 mic.mute();
@@ -499,7 +504,7 @@ impl MediaSession {
         }
         let capture = self.capture.clone();
         let tx = self.processor.tx.clone();
-        tokio::spawn(async move {
+        self.rt.spawn(async move {
             // Solta o atual antes: alguns drivers não abrem o mesmo dispositivo duas vezes
             let old = capture.lock().unwrap().take();
             drop(old);
@@ -512,6 +517,7 @@ impl MediaSession {
 
     /// Assistir ou deixar de assistir a transmissão de alguém
     pub fn set_watching(&self, identity: &str, watching: bool) {
+        let _rt = self.rt.enter();
         let watched = {
             let mut w = self.watched.lock().unwrap();
             if watching {
@@ -536,6 +542,7 @@ impl MediaSession {
 
     /// Câmera em destaque recebe a camada de 720p; as da grade, a de 360p
     pub fn set_focus(&self, focused: Option<&str>) {
+        let _rt = self.rt.enter();
         let focused = focused.map(str::to_string);
         for (identity, participant) in self.room.remote_participants() {
             for publication in participant.track_publications().values() {
@@ -902,6 +909,18 @@ mod tests {
             ),
             "eventos: {speakers:?}"
         );
+
+        // Mute, assinatura e destaque vêm da thread da UI, fora do runtime do tokio
+        // (o unmute do SDK faz tokio::spawn e derrubava o app ao entrar na call)
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                ana.set_muted(true);
+                ana.set_muted(false);
+                bia.set_watching("ana", true);
+                bia.set_focus(Some("ana"));
+                bia.set_focus(None);
+            });
+        });
 
         // Ana sai: a faixa dela some do mixer da Bia
         ana.close().await;

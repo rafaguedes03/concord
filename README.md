@@ -41,7 +41,7 @@ bridge             Concord 1.6.0 (Electron): leva quem usa o 1.5.x para o 2.0
 3. Libere no roteador/firewall: **TCP 3002** (servidor), **TCP 7880** (sinalização), **TCP 7881** e **UDP 7882** (mídia).
 4. Inicie o servidor: dois cliques em `INICIAR-SERVIDOR.bat`, ou `cargo run --release -p concord-server`.
 
-Em Docker: `docker compose up -d --build` (a imagem já traz o `livekit-server`).
+Em Docker: `docker compose up -d --build` sobe o servidor local; no ZimaOS, `docker compose -f docker-compose.zima.yml up -d --build`. A imagem já traz o `livekit-server`.
 
 ### 2. App
 Seus amigos abrem `http://SEU_IP:3002` e baixam:
