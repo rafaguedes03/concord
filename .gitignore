@@ -1,11 +1,12 @@
-# Dependências
+# Configuração local
+server/.env
+# Restos do app Electron (podem ser apagados)
 node_modules/
 package-lock.json
-server/.env
-# Builds e temporários
-dist/
-dist-electron/
-build-temp/
+/dist/
+/dist-electron/
+/build-temp/
+# Temporários
 *.log
 
 # Arquivos binários pesados e executáveis
@@ -17,8 +18,10 @@ server/public/*.zip
 .DS_Store
 Thumbs.db
 server/public/*.deb
+server/public/concord-linux
+server/concord-server
 
-# LiveKit (binário baixado por plataforma e config gerado pelo server.js)
+# LiveKit (binário baixado por plataforma e config gerado pelo servidor)
 server/livekit.yaml
 server/bin/livekit-server
 

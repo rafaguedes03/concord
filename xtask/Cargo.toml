@@ -1,0 +1,11 @@
+[package]
+name = "xtask"
+description = "Tarefas do projeto: versão, empacotamento e a ponte do app Electron"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+serde_json.workspace = true
+sha2 = "0.11"

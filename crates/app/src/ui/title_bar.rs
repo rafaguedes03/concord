@@ -140,11 +140,41 @@ pub fn update_banner(ui: &mut egui::Ui, app: &mut Concord) {
                     });
                 widgets::truncated(ui, RichText::new(&update.notes).size(12.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if widgets::text_button(ui, "Baixar a nova versão", widgets::Tone::Accent, true)
-                        .clicked()
-                        && let Ok(url) = crate::net::socketio::http_url(&app.server)
-                    {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(url.as_str()));
+                    use crate::app::UpdatePhase;
+                    match app.updating.clone() {
+                        Some(UpdatePhase::Downloading(p)) => {
+                            ui.add(
+                                egui::ProgressBar::new(p)
+                                    .desired_width(160.0)
+                                    .text(format!("Baixando {:.0}%", p * 100.0)),
+                            );
+                        }
+                        // Sem como se trocar sozinho (ou se a troca falhou): página de download
+                        phase if !app.can_self_update || phase.is_some() => {
+                            if widgets::text_button(
+                                ui,
+                                "Baixar a nova versão",
+                                widgets::Tone::Accent,
+                                true,
+                            )
+                            .clicked()
+                                && let Ok(url) = crate::net::socketio::http_url(&app.server)
+                            {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(url.as_str()));
+                            }
+                        }
+                        _ => {
+                            if widgets::text_button(
+                                ui,
+                                "Atualizar agora",
+                                widgets::Tone::Accent,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                app.start_update();
+                            }
+                        }
                     }
                 });
             });

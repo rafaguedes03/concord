@@ -1,4 +1,4 @@
-//! Configuração lida de `server/.env` e das variáveis de ambiente (mesmas do server.js).
+//! Configuração lida de `server/.env` e das variáveis de ambiente (as mesmas do antigo server.js).
 
 use std::path::{Path, PathBuf};
 

@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+  <title>Concord</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; height: 100vh; display: flex; align-items: center; justify-content: center;
+      background: #0a0a12; color: #e8e0f0; font: 14px/1.5 "Segoe UI", system-ui, sans-serif;
+    }
+    .card { width: 440px; padding: 28px; background: #14141f; border: 1px solid rgba(255,45,120,.35); border-radius: 12px; }
+    .logo { width: 44px; height: 44px; border-radius: 10px; background: #ff2d78; color: #fff;
+            display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 22px; }
+    h1 { font-size: 18px; margin: 14px 0 6px; }
+    p { margin: 0 0 14px; color: #a098b0; }
+    .bar { height: 8px; background: #1e1e30; border-radius: 4px; overflow: hidden; }
+    .bar div { height: 100%; width: 0; background: #00ffcc; transition: width .2s; }
+    .status { margin-top: 10px; font-size: 12px; color: #a098b0; min-height: 18px; }
+    .error { color: #ff7070; }
+    .buttons { display: none; gap: 8px; margin-top: 16px; }
+    button { border: 0; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
+    .primary { background: #ff2d78; color: #1a0010; }
+    .neutral { background: #1e1e30; color: #e8e0f0; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo">C</div>
+    <h1>O Concord 2.0 chegou</h1>
+    <p>A nova versão é nativa: abre mais rápido, usa menos memória e mantém seu apelido e suas preferências.</p>
+    <div class="bar"><div id="bar"></div></div>
+    <div class="status" id="status">Preparando...</div>
+    <div class="buttons" id="buttons">
+      <button class="primary" id="retry">Tentar de novo</button>
+      <button class="neutral" id="page">Abrir página de download</button>
+    </div>
+  </div>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    // Tudo que o app antigo guardou (apelido, servidor, id, foto, ruído...)
+    const storage = {};
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      storage[key] = localStorage.getItem(key);
+    }
+    let server = storage.dc_server;
+
+    const fail = (msg) => {
+      $('status').textContent = msg;
+      $('status').className = 'status error';
+      $('buttons').style.display = 'flex';
+    };
+
+    const install = async () => {
+      $('buttons').style.display = 'none';
+      $('status').className = 'status';
+      $('status').textContent = 'Baixando o instalador do Concord 2.0...';
+      try {
+        await window.bridge.install(server, storage);
+        $('bar').style.width = '100%';
+        $('status').textContent = 'Instalando... o Concord 2.0 abre sozinho em instantes.';
+      } catch (err) {
+        fail('Não foi possível instalar automaticamente: ' + (err && err.message ? err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') : err));
+      }
+    };
+
+    window.bridge.onProgress((p) => {
+      $('bar').style.width = Math.round(p * 100) + '%';
+      $('status').textContent = 'Baixando o instalador: ' + Math.round(p * 100) + '%';
+    });
+    $('retry').onclick = install;
+    $('page').onclick = () => window.bridge.openPage(server);
+
+    window.bridge.info().then((info) => {
+      server = server || info.defaultServer;
+      if (info.platform === 'win32') install();
+      else fail('No Linux, instale o Concord 2.0 pelo pacote concord.deb da página de download.');
+    });
+  </script>
+</body>
+</html>

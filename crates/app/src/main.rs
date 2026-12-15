@@ -14,6 +14,7 @@ mod state;
 mod test_server;
 mod tray;
 mod ui;
+mod update;
 
 use app::{Concord, Notifier};
 use tracing_subscriber::EnvFilter;
@@ -28,8 +29,17 @@ fn main() -> eframe::Result<()> {
         .with_target(false)
         .init();
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let updated = args.iter().any(|a| a == update::UPDATED_ARG);
+    // Preferências do app Electron, entregues pela ponte 1.6.0 via instalador
+    let import = args
+        .iter()
+        .position(|a| a == "--import")
+        .and_then(|i| args.get(i + 1))
+        .map(std::path::PathBuf::from);
+
     let (notifier, events) = Notifier::new();
-    if !instance::acquire(&notifier) {
+    if !instance::acquire(&notifier, updated) {
         tracing::info!("O Concord já está aberto; trazendo a janela para frente.");
         return Ok(());
     }
@@ -41,7 +51,17 @@ fn main() -> eframe::Result<()> {
         .build()
         .expect("runtime tokio");
 
-    let settings = config::Settings::load();
+    let mut settings = config::Settings::load();
+    if let Some(path) = import {
+        if let Some(storage) = std::fs::read_to_string(&path).ok().and_then(|t| {
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&t).ok()
+        }) && settings.import_legacy(&storage)
+        {
+            tracing::info!("Preferências do Concord 1.x importadas");
+            settings.save();
+        }
+        let _ = std::fs::remove_file(path);
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Concord")
         .with_app_id("concord")

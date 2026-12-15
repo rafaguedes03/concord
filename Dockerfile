@@ -8,6 +8,7 @@ WORKDIR /src
 # Só o necessário para o servidor (o app desktop não entra na imagem)
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
+COPY xtask/ xtask/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p concord-server \

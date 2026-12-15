@@ -15,9 +15,16 @@ const MAGIC: &[u8] = b"concord:show\n";
 
 /// `true` se esta é a primeira instância (e passa a escutar as próximas).
 /// `false` se outra já estava aberta (ela foi avisada para aparecer).
-pub fn acquire(notifier: &Notifier) -> bool {
+/// Com `wait` (reaberto por uma atualização), espera a versão antiga fechar.
+pub fn acquire(notifier: &Notifier, wait: bool) -> bool {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, PORT));
-    match TcpListener::bind(addr) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(if wait { 15 } else { 0 });
+    let mut bound = TcpListener::bind(addr);
+    while bound.is_err() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+        bound = TcpListener::bind(addr);
+    }
+    match bound {
         Ok(listener) => {
             let notifier = notifier.clone();
             std::thread::Builder::new()

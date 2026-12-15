@@ -78,12 +78,23 @@ pub enum AppEvent {
         result: Result<bool, String>,
     },
     ScreenSources(Vec<ScreenSource>),
+    UpdateProgress(f32),
+    UpdateFailed(String),
+    /// Binário novo instalado: reabrir por ele e fechar este
+    UpdateReady(std::path::PathBuf),
     Alert(String),
     VersionChecked(VersionInfo),
     ChatImage(String),
     Avatar(String),
     ShowWindow,
     Quit,
+}
+
+/// Atualização automática em andamento
+#[derive(Debug, Clone, PartialEq)]
+pub enum UpdatePhase {
+    Downloading(f32),
+    Failed(String),
 }
 
 /// Envia eventos para a interface e pede um novo quadro
@@ -156,6 +167,9 @@ pub struct Concord {
     pub frames: VideoFrames,
     camera_busy: bool,
     screen_busy: bool,
+    pub updating: Option<UpdatePhase>,
+    /// O executável pode se trocar sozinho (falso no .deb, que fica em /usr)
+    pub can_self_update: bool,
 }
 
 impl Concord {
@@ -190,6 +204,8 @@ impl Concord {
             frames: VideoFrames::default(),
             camera_busy: false,
             screen_busy: false,
+            updating: None,
+            can_self_update: !cfg!(test) && crate::update::can_self_update(),
         };
         // Com apelido salvo, entra direto (como o app antigo)
         if !app.settings.nickname.is_empty() {
@@ -307,6 +323,25 @@ impl Concord {
                     picker.set_sources(sources);
                 }
             }
+            AppEvent::UpdateProgress(p) => self.updating = Some(UpdatePhase::Downloading(p)),
+            AppEvent::UpdateFailed(err) => {
+                tracing::error!("[AutoUpdate] Erro: {err}");
+                self.updating = Some(UpdatePhase::Failed(err.clone()));
+                self.alert(format!("Erro ao atualizar automaticamente: {err}"));
+            }
+            AppEvent::UpdateReady(exe) => match crate::update::relaunch(&exe) {
+                Ok(()) => {
+                    tracing::info!("[AutoUpdate] Versão nova instalada, reiniciando");
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(err) => {
+                    self.updating = None;
+                    self.alert(format!(
+                        "A versão nova foi instalada. Abra o Concord de novo para usá-la. ({err:#})"
+                    ));
+                }
+            },
             AppEvent::Alert(msg) => self.alert(msg),
             AppEvent::VersionChecked(info) => {
                 if let Some(version) = info.version {
@@ -522,6 +557,45 @@ impl Concord {
     }
 
     /// Verifica o version.json do servidor (com cache-busting)
+    /// Baixa e instala a versão nova publicada no servidor
+    pub fn start_update(&mut self) {
+        if matches!(self.updating, Some(UpdatePhase::Downloading(_))) {
+            return;
+        }
+        let Ok(base) = crate::net::socketio::http_url(&self.server) else {
+            return;
+        };
+        self.updating = Some(UpdatePhase::Downloading(0.0));
+        let notifier = self.notifier.clone();
+        self.spawn(async move {
+            let result = async {
+                let mut url = base.join("/download/version.json")?;
+                url.set_query(Some("t=update"));
+                let info: VersionInfo = reqwest::get(url).await?.error_for_status()?.json().await?;
+                let binary = crate::update::binary_url(&base, &info).ok_or_else(|| {
+                    anyhow::anyhow!("o servidor ainda não publicou o app para este sistema")
+                })?;
+                tracing::info!("[AutoUpdate] Baixando {binary}");
+                let staged = crate::update::staging_path()?;
+                let mut last = 0.0f32;
+                let progress = notifier.clone();
+                crate::update::download(binary, &staged, |p| {
+                    if p - last >= 0.01 || p >= 1.0 {
+                        last = p;
+                        progress.send(AppEvent::UpdateProgress(p));
+                    }
+                })
+                .await?;
+                tokio::task::spawn_blocking(move || crate::update::install(&staged)).await?
+            }
+            .await;
+            notifier.send(match result {
+                Ok(exe) => AppEvent::UpdateReady(exe),
+                Err(err) => AppEvent::UpdateFailed(format!("{err:#}")),
+            });
+        });
+    }
+
     pub fn check_for_updates(&self) {
         let Ok(base) = crate::net::socketio::http_url(&self.server) else {
             return;

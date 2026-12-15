@@ -114,6 +114,50 @@ impl Settings {
     }
 }
 
+impl Settings {
+    /// Preferências do app Electron (dump do localStorage feito pela ponte 1.6.0).
+    /// Só vale para uma instalação nova: quem já usa o app nativo não é sobrescrito.
+    /// Os dispositivos ficam de fora: os ids do navegador não correspondem aos nomes nativos.
+    pub fn import_legacy(&mut self, storage: &serde_json::Map<String, serde_json::Value>) -> bool {
+        if !self.nickname.is_empty() {
+            return false;
+        }
+        let get = |key: &str| {
+            storage
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        };
+        let Some(nickname) = get("dc_nickname") else {
+            return false;
+        };
+        self.nickname = nickname.chars().take(32).collect();
+        if let Some(server) = get("dc_server") {
+            self.server = server.to_string();
+        }
+        if let Some(id) = get("concord_user_id").filter(|id| id.starts_with("usr_")) {
+            self.user_id = id.to_string();
+        }
+        let avatar = get(&format!("concord_avatar_{}", self.user_id)).or(get("concord_avatar"));
+        if let Some(avatar) = avatar.filter(|a| a.starts_with("data:image/")) {
+            self.avatar = Some(avatar.to_string());
+        }
+        self.noise_mode = if get("dc_noise_mode") == Some("manual") {
+            NoiseMode::Manual
+        } else {
+            NoiseMode::Auto
+        };
+        self.noise_gate_enabled = get("dc_noise_enabled") != Some("false");
+        if let Some(t) = get("dc_noise_threshold").and_then(|t| t.parse::<u8>().ok()) {
+            self.noise_threshold = t;
+        }
+        self.hide_no_video = get("dc_hide_no_video") == Some("1");
+        self.normalize();
+        true
+    }
+}
+
 /// `usr_` + 10 letras base36, como o app Electron gerava
 fn new_user_id() -> String {
     const BASE36: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
@@ -126,6 +170,43 @@ fn new_user_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn importa_preferencias_do_app_antigo() {
+        let storage = serde_json::json!({
+            "dc_nickname": "Gustavo",
+            "dc_server": "meu.ip:3001",
+            "concord_user_id": "usr_abcdefghij",
+            "concord_avatar_usr_abcdefghij": "data:image/jpeg;base64,AAAA",
+            "dc_noise_mode": "manual",
+            "dc_noise_enabled": "false",
+            "dc_noise_threshold": "22",
+            "dc_hide_no_video": "1",
+            "dc_mic_device": "a1b2c3"
+        });
+        let mut s = Settings::default();
+        assert!(s.import_legacy(storage.as_object().unwrap()));
+        assert_eq!(s.nickname, "Gustavo");
+        assert_eq!(s.server, "meu.ip:3002");
+        assert_eq!(s.user_id, "usr_abcdefghij");
+        assert_eq!(s.avatar.as_deref(), Some("data:image/jpeg;base64,AAAA"));
+        assert_eq!(s.noise_mode, NoiseMode::Manual);
+        assert!(!s.noise_gate_enabled);
+        assert_eq!(s.noise_threshold, 22);
+        assert!(s.hide_no_video);
+        assert_eq!(s.mic_device, None);
+
+        // Quem já usa o app nativo não é sobrescrito
+        let mut used = Settings {
+            nickname: "Outro".into(),
+            ..Default::default()
+        };
+        assert!(!used.import_legacy(storage.as_object().unwrap()));
+        assert_eq!(used.nickname, "Outro");
+        // Sem apelido salvo não há o que importar
+        let mut fresh = Settings::default();
+        assert!(!fresh.import_legacy(&serde_json::Map::new()));
+    }
 
     #[test]
     fn normaliza_valores_antigos() {

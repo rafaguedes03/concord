@@ -1,0 +1,7 @@
+{
+  "name": "concord",
+  "productName": "Concord",
+  "version": "__BRIDGE_VERSION__",
+  "description": "Concord 1.6: instala o Concord 2.0 nativo",
+  "main": "main.js"
+}

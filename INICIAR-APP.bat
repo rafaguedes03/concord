@@ -1,21 +1,7 @@
 @echo off
-title DISCORD CLONE
-color 0A
-cls
-echo ========================================================
-echo              INICIANDO DISCORD CLONE
-echo ========================================================
+chcp 65001 >nul
+title CONCORD
+cd /d "%~dp0"
+if exist "target\release\concord.exe" (start "" "target\release\concord.exe" & exit /b) else cargo run --release -p concord
 echo.
-
-if exist "dist-electron\win-unpacked\Discord Clone.exe" (
-    echo [OK] Abrindo o executavel compilado...
-    start "" "dist-electron\win-unpacked\Discord Clone.exe"
-    exit
-) else if exist "dist-electron\Discord Clone.exe" (
-    echo [OK] Abrindo o executavel compilado...
-    start "" "dist-electron\Discord Clone.exe"
-    exit
-) else (
-    echo [INFO] Iniciando via Electron...
-    npm run dev:electron
-)
+pause

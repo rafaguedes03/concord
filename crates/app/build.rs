@@ -3,6 +3,8 @@
 
 use std::path::Path;
 
+const DESCRIPTION: &str = "Concord";
+
 fn main() {
     let env_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server/.env");
     println!("cargo:rerun-if-changed={}", env_path.display());
@@ -33,5 +35,16 @@ fn main() {
         for lib in ["gio-2.0", "gobject-2.0", "glib-2.0"] {
             println!("cargo:rustc-link-lib=dylib={lib}");
         }
+    }
+
+    // Ícone do executável no Windows (Explorer, barra de tarefas, atalhos)
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let icon = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/icon.ico");
+        println!("cargo:rerun-if-changed={}", icon.display());
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon(&icon.to_string_lossy());
+        res.set("ProductName", "Concord");
+        res.set("FileDescription", DESCRIPTION);
+        res.compile().expect("recursos do Windows (ícone)");
     }
 }
