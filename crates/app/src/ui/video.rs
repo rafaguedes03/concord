@@ -51,21 +51,30 @@ pub fn contain(area: Rect, size: egui::Vec2) -> Rect {
     Rect::from_center_size(area.center(), size * scale)
 }
 
+/// Inverte a textura na horizontal (a própria câmera aparece como num espelho)
+fn mirrored(uv: Rect, mirror: bool) -> Rect {
+    if mirror {
+        Rect::from_min_max(pos2(uv.max.x, uv.min.y), pos2(uv.min.x, uv.max.y))
+    } else {
+        uv
+    }
+}
+
 /// Desenha o vídeo inteiro, com tarjas pretas (transmissões, destaque)
-pub fn paint_contain(ui: &egui::Ui, area: Rect, texture: &TextureHandle, radius: u8) {
+pub fn paint_contain(ui: &egui::Ui, area: Rect, texture: &TextureHandle, radius: u8, mirror: bool) {
     ui.painter()
         .rect_filled(area, CornerRadius::same(radius), Color32::BLACK);
     let rect = contain(area, texture.resolution_vec2());
     ui.painter().image(
         texture.id(),
         rect,
-        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        mirrored(Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), mirror),
         Color32::WHITE,
     );
 }
 
 /// Desenha o vídeo preenchendo `area`, cortando as sobras (câmeras na grade)
-pub fn paint_cover(ui: &egui::Ui, area: Rect, texture: &TextureHandle, radius: u8) {
+pub fn paint_cover(ui: &egui::Ui, area: Rect, texture: &TextureHandle, radius: u8, mirror: bool) {
     let size = texture.resolution_vec2();
     let scale = (area.width() / size.x).max(area.height() / size.y);
     let visible = vec2(
@@ -73,7 +82,7 @@ pub fn paint_cover(ui: &egui::Ui, area: Rect, texture: &TextureHandle, radius: u
         area.height() / (size.y * scale),
     );
     let min = pos2((1.0 - visible.x) / 2.0, (1.0 - visible.y) / 2.0);
-    let uv = Rect::from_min_size(min, visible);
+    let uv = mirrored(Rect::from_min_size(min, visible), mirror);
     let shape = egui::epaint::RectShape::filled(area, CornerRadius::same(radius), Color32::WHITE)
         .with_texture(texture.id(), uv);
     ui.painter().add(shape);
@@ -106,6 +115,15 @@ pub fn grid(n: usize, area: egui::Vec2, gap: f32, min_width: f32) -> (usize, egu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn espelho_inverte_so_na_horizontal() {
+        let uv = Rect::from_min_max(pos2(0.1, 0.2), pos2(0.9, 0.8));
+        assert_eq!(mirrored(uv, false), uv);
+        let m = mirrored(uv, true);
+        assert_eq!((m.min.x, m.max.x), (0.9, 0.1));
+        assert_eq!((m.min.y, m.max.y), (0.2, 0.8));
+    }
 
     #[test]
     fn grade_escolhe_o_maior_bloco() {

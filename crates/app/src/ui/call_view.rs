@@ -386,7 +386,7 @@ fn person_tile(ui: &mut egui::Ui, app: &mut Concord, u: &User, size: egui::Vec2)
     ui.painter()
         .rect_filled(rect, CornerRadius::same(12), SURFACE);
     match &texture {
-        Some(texture) => tiles::paint_cover(ui, rect, texture, 12),
+        Some(texture) => tiles::paint_cover(ui, rect, texture, 12, me),
         None => {
             let side = (rect.height() * 0.42).clamp(40.0, 96.0);
             let av = Rect::from_center_size(rect.center() - vec2(0.0, 10.0), vec2(side, side));
@@ -464,7 +464,7 @@ fn stream_tile(ui: &mut egui::Ui, app: &mut Concord, u: &User, size: egui::Vec2)
     if watching {
         let key = (u.id.clone(), VideoKind::Screen);
         match app.ui.videos.get(ui.ctx(), &app.frames, &key) {
-            Some(texture) => tiles::paint_contain(ui, rect, &texture, 12),
+            Some(texture) => tiles::paint_contain(ui, rect, &texture, 12, false),
             None => loading(ui, rect, "Carregando transmissão..."),
         }
         if tile.hovered() {
@@ -592,6 +592,7 @@ fn focus_view(ui: &mut egui::Ui, app: &mut Concord, focus: &Focus) {
         .cloned();
     let Some(user) = user else { return };
     let me = app.model.my_id() == Some(id.as_str());
+    let own_camera = me && kind == VideoKind::Camera;
 
     // Barra do destaque
     ui.horizontal(|ui| {
@@ -662,7 +663,7 @@ fn focus_view(ui: &mut egui::Ui, app: &mut Concord, focus: &Focus) {
         .videos
         .get(ui.ctx(), &app.frames, &(id.clone(), kind))
     {
-        Some(texture) => tiles::paint_contain(ui, rect, &texture, 12),
+        Some(texture) => tiles::paint_contain(ui, rect, &texture, 12, own_camera),
         None => loading(ui, rect, "Carregando vídeo..."),
     }
     if resp.double_clicked() {
